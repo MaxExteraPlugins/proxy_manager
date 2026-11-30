@@ -35,7 +35,7 @@ __id__ = "proxy_manager"
 __name__ = "Proxy Manager"
 __description__ = "Поиск и проверка рабочих MTProto, WebProxy и SOCKS5 прокси из каналов Telegram."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.0.39"
+__version__ = "1.0.72"
 __icon__ = "MaxExteraPluginsStickers/35"
 __min_version__ = "12.10.6"
 
@@ -1091,8 +1091,8 @@ class L:
             "en": "Proxy search already in progress...",
         },
         "quick_search_searching": {
-            "ru": "⚡ Поиск лучшего рабочего прокси...",
-            "en": "⚡ Searching for best working proxy...",
+            "ru": "⚡ Быстрый поиск рабочего прокси...",
+            "en": "⚡ Quick search for working proxy...",
         },
         "quick_search_success": {
             "ru": "⚡ Подключено: {0} ({1} ms)",
@@ -1159,12 +1159,20 @@ class L:
             "en": "Scanning channels...",
         },
         "scan_progress_msg": {
-            "ru": "Канал {0}/{1}: @{2}\nПроверено сообщений: {3}\nНайдено кандидатов: {4}",
-            "en": "Channel {0}/{1}: @{2}\nMessages checked: {3}\nFound candidates: {4}",
+            "ru": "Канал {0}/{1}: @{2}\nПроверено сообщений: {3}\nНайдено прокси: {4}",
+            "en": "Channel {0}/{1}: @{2}\nMessages checked: {3}\nFound proxies: {4}",
         },
         "scan_progress_ping": {
-            "ru": "Проверка {0} найденных прокси на пинг и доступность...",
-            "en": "Testing {0} found proxies for latency and availability...",
+            "ru": "Проверка прокси: {0}/{1} проверено...",
+            "en": "Checking proxies: {0}/{1} checked...",
+        },
+        "minimize": {
+            "ru": "Свернуть",
+            "en": "Minimize",
+        },
+        "scan_minimized": {
+            "ru": "Сканирование продолжается в фоне",
+            "en": "Scan continues in background",
         },
         "scan_cancelled": {
             "ru": "Сканирование отменено пользователем",
@@ -1822,72 +1830,118 @@ def _parse_channel_token(raw, default_flag=1):
         return None
 
     res = None
-    m_c = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/c/(\d+)/(\d+)", raw, re.IGNORECASE)
-    if m_c:
-        cid = int(m_c.group(1))
-        tid = int(m_c.group(2))
-        clean_chat = str(-1000000000000 - cid if cid < 1000000000000 else -cid)
+    if re.match(r"^https?://", raw, re.IGNORECASE) and not re.match(r"^https?://(?:t\.me|telegram\.me)/", raw, re.IGNORECASE):
+        norm_url = raw
+        m_gh = re.match(r"^https?://github\.com/([^/]+/[^/]+)/blob/(.+)$", norm_url, re.IGNORECASE)
+        if m_gh:
+            norm_url = f"https://raw.githubusercontent.com/{m_gh.group(1)}/{m_gh.group(2)}"
+        try:
+            parsed = urllib.parse.urlparse(norm_url)
+            short_path = (parsed.path or "").strip("/")
+            if len(short_path) > 26:
+                short_path = "..." + short_path[-24:]
+            disp = f"🌐 {parsed.netloc}/{short_path}" if short_path else f"🌐 {parsed.netloc}"
+        except Exception:
+            disp = f"🌐 {norm_url[:36]}"
         res = {
-            "chat": clean_chat,
-            "topic_id": tid,
-            "display": f"ID:{cid} (тема #{tid})",
+            "chat": norm_url,
+            "topic_id": None,
+            "type": "url",
+            "display": disp,
         }
     else:
-        m_pub = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([^/?#]+)/(\d+)", raw, re.IGNORECASE)
-        if m_pub and m_pub.group(1).lower() not in ("proxy", "socks", "joinchat", "addstickers", "c"):
-            ch = m_pub.group(1).lstrip("@")
-            tid = int(m_pub.group(2))
+        m_c = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/c/(\d+)/(\d+)", raw, re.IGNORECASE)
+        if m_c:
+            cid = int(m_c.group(1))
+            tid = int(m_c.group(2))
+            clean_chat = str(-1000000000000 - cid if cid < 1000000000000 else -cid)
             res = {
-                "chat": ch,
+                "chat": clean_chat,
                 "topic_id": tid,
-                "display": f"@{ch} (тема #{tid})",
+                "display": f"ID:{cid} (тема #{tid})",
             }
-        elif ":" in raw:
-            parts = raw.split(":", 1)
-            ch = parts[0].strip().lstrip("@")
-            try:
-                tid = int(parts[1].strip())
+        else:
+            m_pub = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([^/?#]+)/(\d+)", raw, re.IGNORECASE)
+            if m_pub and m_pub.group(1).lower() not in ("proxy", "socks", "joinchat", "addstickers", "c"):
+                ch = m_pub.group(1).lstrip("@")
+                tid = int(m_pub.group(2))
                 res = {
                     "chat": ch,
                     "topic_id": tid,
-                    "display": f"@{ch} (тема #{tid})" if not ch.startswith("-") else f"ID:{ch} (тема #{tid})",
+                    "display": f"@{ch} (тема #{tid})",
                 }
-            except ValueError:
-                pass
-        elif "/" in raw and not raw.startswith("http"):
-            parts = raw.split("/", 1)
-            ch = parts[0].strip().lstrip("@")
-            try:
-                tid = int(parts[1].strip())
+            elif ":" in raw:
+                parts = raw.split(":", 1)
+                ch = parts[0].strip().lstrip("@")
+                try:
+                    tid = int(parts[1].strip())
+                    res = {
+                        "chat": ch,
+                        "topic_id": tid,
+                        "display": f"@{ch} (тема #{tid})" if not ch.startswith("-") else f"ID:{ch} (тема #{tid})",
+                    }
+                except ValueError:
+                    pass
+            elif "/" in raw and not raw.startswith("http"):
+                parts = raw.split("/", 1)
+                ch = parts[0].strip().lstrip("@")
+                try:
+                    tid = int(parts[1].strip())
+                    res = {
+                        "chat": ch,
+                        "topic_id": tid,
+                        "display": f"@{ch} (тема #{tid})" if not ch.startswith("-") else f"ID:{ch} (тема #{tid})",
+                    }
+                except ValueError:
+                    pass
+
+            if not res:
+                m_simple = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:joinchat/|\+)?([a-zA-Z0-9_+]+)", raw, re.IGNORECASE)
+                if m_simple:
+                    ch = m_simple.group(1).lstrip("+")
+                else:
+                    ch = raw.lstrip("@").strip()
+
+                if not ch:
+                    return None
+
                 res = {
                     "chat": ch,
-                    "topic_id": tid,
-                    "display": f"@{ch} (тема #{tid})" if not ch.startswith("-") else f"ID:{ch} (тема #{tid})",
+                    "topic_id": None,
+                    "display": f"@{ch}" if not ch.startswith("-") else f"ID: {ch}",
                 }
-            except ValueError:
-                pass
-
-        if not res:
-            m_simple = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:joinchat/|\+)?([a-zA-Z0-9_+]+)", raw, re.IGNORECASE)
-            if m_simple:
-                ch = m_simple.group(1).lstrip("+")
-            else:
-                ch = raw.lstrip("@").strip()
-
-            if not ch:
-                return None
-
-            res = {
-                "chat": ch,
-                "topic_id": None,
-                "display": f"@{ch}" if not ch.startswith("-") else f"ID: {ch}",
-            }
 
     try:
         res["flag"] = int(flag)
     except Exception:
         res["flag"] = 1
     return res
+
+
+def _fetch_url_proxy_candidates(url, display_name=""):
+    text = ""
+    try:
+        if dex.loaded:
+            res = dex.call("httpGet", str(url))
+            if res:
+                text = str(res)
+    except Exception:
+        pass
+    if not text:
+        try:
+            import urllib.request
+            req = urllib.request.Request(str(url), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw_bytes = resp.read(1024 * 1024)
+                text = raw_bytes.decode("utf-8", errors="ignore")
+        except Exception as e:
+            log(f"fetch_url_proxy_candidates err for {url}: {e}")
+    if not text:
+        return []
+    cands = _extract_proxies_from_raw_text(text)
+    for p in cands:
+        p["source"] = display_name or str(url)
+    return cands
 
 
 def _py_add_proxy(link):
@@ -1940,15 +1994,70 @@ def _py_apply_proxy(link):
     return False
 
 
+def _python_batch_check(candidates_list, timeout_ms=3000):
+    import socket as _sock
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    timeout_sec = max(2.5, float(timeout_ms) / 1000.0)
+
+    def _check_one(item):
+        try:
+            srv = str(item.get("server") or "").strip()
+            prt = int(item.get("port") or 0)
+            ptype = str(item.get("type") or "MTProto")
+            if prt <= 0 and ptype.lower() == "webproxy":
+                prt = 443
+            if not srv or prt <= 0:
+                return None
+            t0 = time.time()
+            s = _sock.create_connection((srv, prt), timeout=timeout_sec)
+            try:
+                s.settimeout(timeout_sec)
+                if ptype.upper() == "SOCKS5":
+                    s.sendall(b"\x05\x01\x00")
+                    resp = s.recv(2)
+                    if len(resp) < 2 or resp[0] != 5:
+                        return None
+                ping = max(1, int((time.time() - t0) * 1000))
+                out = dict(item)
+                out["ping"] = ping
+                return out
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        except Exception:
+            return None
+
+    alive = []
+    if not candidates_list:
+        return alive
+    workers = min(16, max(2, len(candidates_list)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_check_one, item) for item in candidates_list]
+        for f in as_completed(futs):
+            try:
+                res = f.result()
+                if res is not None:
+                    alive.append(res)
+            except Exception:
+                pass
+    alive.sort(key=lambda x: x.get("ping", 999999))
+    return alive
+
+
 def _batch_check_candidates(candidates_list, timeout_ms=3000):
     if dex.loaded:
         try:
             res_str = dex.call("pyBatchCheck", json.dumps(candidates_list), timeout_ms)
             if res_str:
-                return json.loads(str(res_str))
+                parsed = json.loads(str(res_str))
+                if parsed:
+                    return parsed
         except Exception as e:
             log(f"dex pyBatchCheck error: {e}")
-    return []
+    return _python_batch_check(candidates_list, timeout_ms=timeout_ms)
 
 
 class AuthorChannelHelper:
@@ -2557,16 +2666,815 @@ class Plugin(BasePlugin):
         except Exception as e:
             self.log(f"add_menu_item error: {e}")
 
+        self._hook_proxy_list_activity()
+        self._hook_proxy_cell_badges()
+        self._register_realtime_observer()
         self._start_media_watchdog()
         self._start_startup_tasks()
         self._start_periodic_worker()
+
+        if not bool(self.get_setting("setup_completed", False)):
+            def _auto_open_wizard():
+                time.sleep(1.5)
+                try:
+                    if not bool(self.get_setting("setup_completed", False)):
+                        run_on_ui_thread(lambda: self._open_setup_wizard())
+                except Exception:
+                    pass
+            threading.Thread(target=_auto_open_wizard, daemon=True).start()
+
+    def _open_pm_settings_from_fragment(self, fragment):
+        try:
+            if dex.loaded:
+                dex.call("openProxyManagerSettings", fragment)
+                return
+        except Exception as e:
+            self.log(f"openProxyManagerSettings dex err: {e}")
+        try:
+            PluginsController = jclass("com.exteragram.messenger.plugins.PluginsController")
+            controller = PluginsController.getInstance()
+            plugins_map = controller.plugins
+            java_plugin = plugins_map.get("proxy_manager")
+            if java_plugin is not None and fragment is not None:
+                PluginSettingsActivity = jclass("com.exteragram.messenger.plugins.ui.PluginSettingsActivity")
+                target = PluginSettingsActivity(java_plugin)
+                fragment.presentFragment(target)
+        except Exception as e:
+            self.log(f"openProxyManagerSettings fallback err: {e}")
+
+    def _hook_proxy_list_activity(self):
+        try:
+            Class = jclass("java.lang.Class")
+            app_loader = ApplicationLoader.applicationContext.getClassLoader()
+
+            pla_jc = Class.forName("org.telegram.ui.ProxyListActivity", False, app_loader)
+            if pla_jc is None:
+                self.log("ProxyListActivity class not found")
+                return
+
+            R_drawable = jclass("org.telegram.messenger.R$drawable")
+
+            def _get_obj_field(obj, name):
+                if obj is None:
+                    return None
+                try:
+                    c = obj.getClass()
+                    while c is not None:
+                        try:
+                            f = c.getDeclaredField(name)
+                            f.setAccessible(True)
+                            return f.get(obj)
+                        except Exception:
+                            c = c.getSuperclass()
+                except Exception:
+                    pass
+                return None
+
+            def _is_ru():
+                try:
+                    lc = LocaleController.getInstance()
+                    loc = lc.getCurrentLocale() if lc is not None else None
+                    lang = str(loc.getLanguage()).lower() if loc is not None else ""
+                    return lang.startswith("ru") or lang.startswith("uk") or lang.startswith("be")
+                except Exception:
+                    return True
+
+            def _settings_title():
+                return "Настройки Proxy Manager" if _is_ru() else "Proxy Manager Settings"
+
+            def _search_title():
+                return "Быстрый поиск прокси" if _is_ru() else "Quick Proxy Search"
+
+            plugin = self
+
+            def _attach_menu_items(menu, fragment):
+                if menu is None:
+                    return False
+                added_any = False
+                try:
+                    tools_icon = int(getattr(R_drawable, "msg_list", R_drawable.msg_settings))
+                    existing_tools = menu.getItem(8897) if hasattr(menu, "getItem") else menu.findViewWithTag(8897)
+                    tools_item = existing_tools if existing_tools is not None else menu.addItem(8897, tools_icon)
+                    if tools_item is not None:
+                        tools_item.setContentDescription("Инструменты Proxy Manager" if _is_ru() else "Proxy Manager Tools")
+                        tools_item.setOnClickListener(OnClickListener(lambda _v, f=fragment: plugin._open_proxy_tools_sheet(f)))
+                        added_any = True
+                except Exception as e:
+                    plugin.log(f"menu tools item err: {e}")
+
+                try:
+                    search_icon = int(R_drawable.msg_search)
+                    existing_search = menu.getItem(8898) if hasattr(menu, "getItem") else menu.findViewWithTag(8898)
+                    search_item = existing_search if existing_search is not None else menu.addItem(8898, search_icon)
+                    if search_item is not None:
+                        search_item.setContentDescription(_search_title())
+                        search_item.setOnClickListener(OnClickListener(lambda _v: threading.Thread(target=plugin._quick_search_and_connect, daemon=True).start()))
+                        added_any = True
+                except Exception as e:
+                    plugin.log(f"menu search item err: {e}")
+
+                try:
+                    settings_icon = int(R_drawable.msg_settings)
+                    existing_settings = menu.getItem(8899) if hasattr(menu, "getItem") else menu.findViewWithTag(8899)
+                    settings_item = existing_settings if existing_settings is not None else menu.addItem(8899, settings_icon)
+                    if settings_item is not None:
+                        settings_item.setContentDescription(_settings_title())
+                        settings_item.setOnClickListener(OnClickListener(lambda _v, f=fragment: plugin._open_pm_settings_from_fragment(f)))
+                        added_any = True
+                except Exception as e:
+                    plugin.log(f"menu settings item err: {e}")
+
+                return added_any
+
+            class _CreateViewHook(MethodHook):
+                def after_hooked_method(self, param):
+                    try:
+                        fragment = param.thisObject
+                        if fragment is None:
+                            return
+                        menu_added = False
+
+                        sab = _get_obj_field(fragment, "simpleActionBar")
+                        if sab is not None:
+                            try:
+                                menu_added = _attach_menu_items(sab.createMenu(), fragment)
+                            except Exception as e:
+                                plugin.log(f"simpleActionBar menu err: {e}")
+
+                        if not menu_added:
+                            try:
+                                ab = fragment.getActionBar()
+                                if ab is not None:
+                                    _attach_menu_items(ab.createMenu(), fragment)
+                            except Exception as e:
+                                plugin.log(f"actionBar menu err: {e}")
+
+                        try:
+                            fv = param.getResult()
+                            if fv is None:
+                                fv = _get_obj_field(fragment, "fragmentView")
+                            if fv is not None and fv.findViewWithTag("pm_floating_bar") is None:
+                                act = fragment.getParentActivity() or fv.getContext()
+                                if act is not None:
+                                    LinearLayout = jclass("android.widget.LinearLayout")
+                                    TextView = jclass("android.widget.TextView")
+                                    View = jclass("android.view.View")
+                                    Gravity = jclass("android.view.Gravity")
+                                    TypedValue = jclass("android.util.TypedValue")
+                                    GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+                                    Theme = jclass("org.telegram.ui.ActionBar.Theme")
+                                    LayoutHelper = jclass("org.telegram.ui.Components.LayoutHelper")
+                                    dp = AndroidUtilities.dp
+
+                                    bar = LinearLayout(act)
+                                    bar.setTag("pm_floating_bar")
+                                    bar.setOrientation(LinearLayout.VERTICAL)
+                                    bar.setGravity(Gravity.CENTER_HORIZONTAL)
+                                    bar.setPadding(dp(10), dp(8), dp(10), dp(8))
+                                    try:
+                                        bg = GradientDrawable()
+                                        bg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+                                        bg.setCornerRadius(float(dp(22)))
+                                        bg.setStroke(dp(1), Theme.getColor(Theme.key_divider))
+                                        bar.setBackground(bg)
+                                        bar.setElevation(float(dp(8)))
+                                    except Exception:
+                                        pass
+
+                                    def _make_pill(label, on_tap, bg_color, text_color):
+                                        tv = TextView(act)
+                                        tv.setText(label)
+                                        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5)
+                                        tv.setSingleLine(True)
+                                        tv.setPadding(dp(14), dp(8), dp(14), dp(8))
+                                        tv.setGravity(Gravity.CENTER)
+                                        try:
+                                            pill_bg = GradientDrawable()
+                                            pill_bg.setCornerRadius(float(dp(14)))
+                                            pill_bg.setColor(bg_color)
+                                            tv.setBackground(pill_bg)
+                                            tv.setTextColor(text_color)
+                                            tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+                                        except Exception:
+                                            pass
+                                        tv.setOnClickListener(OnClickListener(lambda _v: on_tap()))
+                                        return tv
+
+                                    row1 = LinearLayout(act)
+                                    row1.setOrientation(LinearLayout.HORIZONTAL)
+                                    row1.setGravity(Gravity.CENTER_VERTICAL)
+
+                                    b_search = _make_pill(
+                                        "Поиск прокси" if _is_ru() else "Find Proxy",
+                                        lambda: threading.Thread(target=plugin._quick_search_and_connect, daemon=True).start(),
+                                        Theme.getColor(Theme.key_featuredStickers_addButton),
+                                        Theme.getColor(Theme.key_featuredStickers_buttonText),
+                                    )
+                                    b_settings = _make_pill(
+                                        "Proxy Manager",
+                                        lambda f=fragment: plugin._open_pm_settings_from_fragment(f),
+                                        Theme.getColor(Theme.key_dialogButtonSelector),
+                                        Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                    )
+
+                                    row1.addView(b_search, LayoutHelper.createLinear(-2, -2, 0, 0, 6, 0))
+                                    row1.addView(b_settings, LayoutHelper.createLinear(-2, -2))
+
+                                    row2 = LinearLayout(act)
+                                    row2.setOrientation(LinearLayout.HORIZONTAL)
+                                    row2.setGravity(Gravity.CENTER_VERTICAL)
+
+                                    b_countries = _make_pill(
+                                        "Страны" if _is_ru() else "Countries",
+                                        lambda a=act: plugin._open_tg_country_filter_sheet(a),
+                                        Theme.getColor(Theme.key_dialogButtonSelector),
+                                        Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                    )
+                                    b_tools = _make_pill(
+                                        "Инструменты" if _is_ru() else "Tools",
+                                        lambda f=fragment: plugin._open_proxy_tools_sheet(f),
+                                        Theme.getColor(Theme.key_dialogButtonSelector),
+                                        Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                    )
+                                    row2.addView(b_countries, LayoutHelper.createLinear(-2, -2, 0, 0, 6, 0))
+                                    row2.addView(b_tools, LayoutHelper.createLinear(-2, -2))
+
+                                    bar.addView(row1, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6))
+                                    bar.addView(row2, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_HORIZONTAL))
+
+                                    fv.addView(bar, LayoutHelper.createFrame(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 16, 0, 16, 16))
+
+                                    try:
+                                        lv = _get_obj_field(fragment, "listView")
+                                        if lv is not None:
+                                            DecelerateInterpolator = jclass("android.view.animation.DecelerateInterpolator")
+                                            interp = DecelerateInterpolator()
+                                            thresh = float(dp(10))
+                                            state = {"hidden": False, "startY": 0.0, "tracking": False}
+
+                                            class _TouchHideListener(dynamic_proxy(View.OnTouchListener)):
+                                                def onTouch(self, v, ev):
+                                                    try:
+                                                        act_mask = int(ev.getActionMasked())
+                                                        if act_mask == 0:
+                                                            state["startY"] = float(ev.getRawY())
+                                                            state["tracking"] = True
+                                                        elif act_mask == 2:
+                                                            cur_y = float(ev.getRawY())
+                                                            if not state["tracking"]:
+                                                                state["startY"] = cur_y
+                                                                state["tracking"] = True
+                                                            else:
+                                                                delta = state["startY"] - cur_y
+                                                                if delta > thresh and not state["hidden"]:
+                                                                    state["hidden"] = True
+                                                                    state["startY"] = cur_y
+                                                                    bar.animate().cancel()
+                                                                    bar.animate().translationY(float(dp(160))).alpha(0.0).setDuration(220).setInterpolator(interp).start()
+                                                                elif delta < -thresh and state["hidden"]:
+                                                                    state["hidden"] = False
+                                                                    state["startY"] = cur_y
+                                                                    bar.animate().cancel()
+                                                                    bar.animate().translationY(0.0).alpha(1.0).setDuration(220).setInterpolator(interp).start()
+                                                        elif act_mask == 1 or act_mask == 3:
+                                                            state["tracking"] = False
+                                                    except Exception:
+                                                        pass
+                                                    return False
+
+                                            lv.setOnTouchListener(_TouchHideListener())
+                                    except Exception as ex:
+                                        plugin.log(f"touch listener err: {ex}")
+                        except Exception as e:
+                            plugin.log(f"floating bar err: {e}")
+                    except Exception as e:
+                        plugin.log(f"ProxyListActivity.createView hook err: {e}")
+
+            m_cv = None
+            for m in pla_jc.getDeclaredMethods():
+                if str(m.getName()) == "createView" and len(m.getParameterTypes()) == 1:
+                    m_cv = m
+                    break
+            if m_cv is None:
+                self.log("ProxyListActivity.createView not found")
+                return
+            m_cv.setAccessible(True)
+            self.hook_method(m_cv, _CreateViewHook())
+        except Exception as e:
+            self.log(f"_hook_proxy_list_activity error: {e}")
 
     def on_plugin_unload(self):
         if hasattr(self, "_channel_helper"):
             self._channel_helper.on_unload()
         self._periodic_worker_started = False
+        self._unregister_realtime_observer()
         self._stop_media_watchdog()
         dex.unload()
+
+    def on_app_event(self, event_type):
+        try:
+            from base_plugin import AppEvent
+            if event_type == AppEvent.RESUME:
+                if getattr(self, "_missed_bg_scan", False):
+                    self._missed_bg_scan = False
+                    threading.Thread(target=self._trigger_background_auto_scan, args=(True,), daemon=True).start()
+        except Exception:
+            pass
+
+    def _is_network_available(self):
+        try:
+            cm = ConnectionsManager.getInstance(int(UserConfig.selectedAccount))
+            st = int(cm.getConnectionState())
+            if st == 2:  # ConnectionStateWaitingForNetwork
+                return False
+        except Exception:
+            pass
+        try:
+            ctx = ApplicationLoader.applicationContext
+            conn = ctx.getSystemService("connectivity")
+            if conn is not None:
+                ni = conn.getActiveNetworkInfo()
+                if ni is None or not ni.isConnected():
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _is_screen_interactive(self):
+        try:
+            ctx = ApplicationLoader.applicationContext
+            pm = ctx.getSystemService("power")
+            if pm is not None:
+                return bool(pm.isInteractive())
+        except Exception:
+            pass
+        return True
+
+    def _get_dead_cache(self):
+        raw = self.get_setting("dead_proxy_cache", "{}")
+        now = int(time.time())
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {}
+        cleaned = {k: int(v) for k, v in data.items() if isinstance(v, (int, float)) and int(v) > now}
+        if len(cleaned) != len(data):
+            self.set_setting("dead_proxy_cache", json.dumps(cleaned))
+        return cleaned
+
+    def _save_dead_cache(self, cache):
+        try:
+            self.set_setting("dead_proxy_cache", json.dumps(cache))
+        except Exception:
+            pass
+
+    def _get_strikes_map(self):
+        raw = self.get_setting("proxy_strikes", "{}")
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+            return dict(data)
+        except Exception:
+            return {}
+
+    def _save_strikes_map(self, strikes):
+        try:
+            self.set_setting("proxy_strikes", json.dumps(strikes))
+        except Exception:
+            pass
+
+    def _clear_dead_cache(self):
+        self.set_setting("dead_proxy_cache", "{}")
+        self.set_setting("proxy_strikes", "{}")
+        BulletinHelper.show_success("Кэш мёртвых прокси и страйки очищены")
+
+    def _record_proxy_strike(self, key, alive):
+        if not key:
+            return False
+        strikes = self._get_strikes_map()
+        dead_cache = self._get_dead_cache()
+        limit = max(1, int(self.get_setting("strikes_limit", 3)))
+        ttl_sec = max(1, int(self.get_setting("dead_ttl_hours", 24))) * 3600
+        if alive:
+            changed = False
+            if key in strikes:
+                strikes.pop(key, None)
+                changed = True
+            if key in dead_cache:
+                dead_cache.pop(key, None)
+                self._save_dead_cache(dead_cache)
+            if changed:
+                self._save_strikes_map(strikes)
+            return False
+        cnt = int(strikes.get(key, 0)) + 1
+        strikes[key] = cnt
+        if cnt >= limit:
+            strikes.pop(key, None)
+            dead_cache[key] = int(time.time()) + ttl_sec
+            self._save_dead_cache(dead_cache)
+            self._save_strikes_map(strikes)
+            return True
+        self._save_strikes_map(strikes)
+        return False
+
+    def _filter_candidates_dead_and_host(self, candidates):
+        if not candidates:
+            return []
+        dead_cache = self._get_dead_cache()
+        max_per_host = int(self.get_setting("max_per_host", 2))
+        host_counts = {}
+        out = []
+        for c in candidates:
+            srv = str(c.get("server") or "").strip().lower()
+            prt = int(c.get("port") or 443)
+            k1 = f"{srv}:{prt}"
+            if k1 in dead_cache or srv in dead_cache:
+                continue
+            if max_per_host > 0 and srv:
+                cnt = host_counts.get(srv, 0)
+                if cnt >= max_per_host:
+                    continue
+                host_counts[srv] = cnt + 1
+            out.append(c)
+        return out
+
+    def _deduplicate_tg_proxies(self, show_toast=True):
+        removed = 0
+        try:
+            from com.exteragram.messenger.proxy import ProxyController
+            from org.telegram.messenger import NotificationCenter
+            pc = ProxyController.getInstance()
+            plist = pc.getProxyList()
+            if plist is None or plist.size() <= 1:
+                if show_toast:
+                    BulletinHelper.show_info("Дубликаты не найдены")
+                return 0
+            cur = pc.getCurrentProxy()
+            seen = set()
+            to_del = []
+            items = list(_iter_java_list(plist))
+            # Prefer keeping current active proxy first
+            if cur is not None:
+                s = getattr(cur, "settings", None)
+                if s is not None:
+                    k = (str(s.getAddress() or "").lower(), int(s.getPort()), str(s.getSecret() or "").lower())
+                    seen.add(k)
+            for pi in items:
+                if pi is None or pi == cur:
+                    continue
+                s = getattr(pi, "settings", None)
+                if s is None:
+                    continue
+                k = (str(s.getAddress() or "").lower(), int(s.getPort()), str(s.getSecret() or "").lower())
+                if k in seen:
+                    to_del.append(pi)
+                else:
+                    seen.add(k)
+            for pi in to_del:
+                try:
+                    pc.deleteProxy(pi)
+                    removed += 1
+                except Exception:
+                    pass
+            if removed > 0:
+                pc.saveProxyList()
+                try:
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+                except Exception:
+                    pass
+            if show_toast:
+                BulletinHelper.show_success(f"Удалено дубликатов: {removed}" if removed > 0 else "Дубликаты не найдены")
+        except Exception as e:
+            self.log(f"deduplicate error: {e}")
+        return removed
+
+    def _sort_tg_proxies_by_ping(self, silent=False):
+        try:
+            from com.exteragram.messenger.proxy import ProxyController
+            from org.telegram.messenger import SharedConfig, NotificationCenter
+            pc = ProxyController.getInstance()
+            plist = pc.getProxyList()
+            if plist is None or plist.size() <= 1:
+                return False
+            cur = pc.getCurrentProxy()
+            items = list(_iter_java_list(plist))
+
+            def _sort_key(pi):
+                if pi == cur:
+                    return (0, 0)
+                av = bool(getattr(pi, "available", False))
+                ping = int(getattr(pi, "ping", 0) or 0)
+                if av and ping > 0:
+                    return (1, ping)
+                if av:
+                    return (2, 99999)
+                return (3, 999999)
+
+            items.sort(key=_sort_key)
+
+            updated = False
+            try:
+                f = pc.getClass().getDeclaredField("proxyList")
+                f.setAccessible(True)
+                internal_list = f.get(pc)
+                if internal_list is not None:
+                    internal_list.clear()
+                    for pi in items:
+                        internal_list.add(pi)
+                    updated = True
+            except Exception:
+                pass
+            try:
+                if SharedConfig.proxyList is not None:
+                    SharedConfig.proxyList.clear()
+                    for pi in items:
+                        SharedConfig.proxyList.add(pi)
+                    updated = True
+            except Exception:
+                pass
+            if updated:
+                try:
+                    sync_m = pc.getClass().getDeclaredMethod("syncProxyList")
+                    sync_m.setAccessible(True)
+                    sync_m.invoke(pc)
+                except Exception:
+                    pass
+                pc.saveProxyList()
+                try:
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+                except Exception:
+                    pass
+                if not silent:
+                    run_on_ui_thread(lambda: BulletinHelper.show_success("Прокси отсортированы по пингу"))
+            return updated
+        except Exception as e:
+            self.log(f"sort_tg_proxies error: {e}")
+            return False
+
+    def _open_tg_country_filter_sheet(self, act):
+        if act is None:
+            act = _get_act()
+        if act is None:
+            return
+        proxies = self._get_current_telegram_proxies()
+        if not proxies:
+            BulletinHelper.show_error(L.g("no_tg_proxies"))
+            return
+        _enrich_proxies_with_country(proxies)
+        groups = {}
+        for p in proxies:
+            flag = p.get("flag", "")
+            country = p.get("country", "") or "Unknown"
+            label = f"{flag} {country}".strip() if flag else country
+            groups.setdefault(label, []).append(p)
+
+        sorted_labels = sorted(groups.keys(), key=lambda k: (-len(groups[k]), k))
+        items_txt = [f"{lbl} ({len(groups[lbl])})" for lbl in sorted_labels]
+        plugin = self
+        b = AlertDialogBuilder(act)
+        b.set_title("Прокси по странам")
+
+        def on_pick(d, which):
+            d.dismiss()
+            if 0 <= which < len(sorted_labels):
+                lbl = sorted_labels[which]
+                plugin._show_country_tg_proxies(act, lbl, groups[lbl])
+
+        b.set_items(items_txt, on_pick)
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
+
+    def _show_country_tg_proxies(self, act, label, p_list):
+        b = AlertDialogBuilder(act)
+        b.set_title(label)
+        rows = [f"{p.get('server')}:{p.get('port')} ({p.get('type', 'MTProto')})" for p in p_list]
+
+        def on_pick(d, which):
+            d.dismiss()
+            if 0 <= which < len(p_list):
+                link = p_list[which].get("link") or ""
+                if link:
+                    _py_apply_proxy(link)
+                    BulletinHelper.show_success(f"Подключено: {p_list[which].get('server')}")
+
+        b.set_items(rows, on_pick)
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
+
+    def _open_proxy_tools_sheet(self, fragment):
+        act = fragment.getParentActivity() if fragment is not None else _get_act()
+        if act is None:
+            return
+        plugin = self
+        b = AlertDialogBuilder(act)
+        b.set_title("Инструменты Proxy Manager")
+        options = [
+            "🔍 Быстрый поиск прокси",
+            "🌍 Фильтр по странам",
+            "⚡ Сортировать по пингу",
+            "🧹 Очистить нерабочие прокси",
+            "♻️ Удалить дубликаты",
+            "⚙️ Настройки Proxy Manager",
+        ]
+
+        def on_pick(d, which):
+            d.dismiss()
+            if which == 0:
+                threading.Thread(target=plugin._quick_search_and_connect, daemon=True).start()
+            elif which == 1:
+                plugin._open_tg_country_filter_sheet(act)
+            elif which == 2:
+                plugin._sort_tg_proxies_by_ping(silent=False)
+            elif which == 3:
+                plugin._on_clean_click()
+            elif which == 4:
+                plugin._deduplicate_tg_proxies(show_toast=True)
+            elif which == 5:
+                plugin._open_pm_settings_from_fragment(fragment)
+
+        b.set_items(options, on_pick)
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
+
+    def _hook_proxy_cell_badges(self):
+        try:
+            Class = jclass("java.lang.Class")
+            app_loader = ApplicationLoader.applicationContext.getClassLoader()
+            cell_jc = Class.forName("org.telegram.ui.ProxyListActivity$TextDetailProxyCell", False, app_loader)
+            if cell_jc is None:
+                return
+            plugin = self
+
+            def _decorate_cell(cell):
+                if not bool(plugin.get_setting("show_proxy_badges", True)):
+                    return
+                try:
+                    f_info = cell.getClass().getDeclaredField("currentInfo")
+                    f_info.setAccessible(True)
+                    info = f_info.get(cell)
+                    if info is None:
+                        return
+                    s = getattr(info, "settings", None)
+                    if s is None:
+                        return
+                    srv = str(s.getAddress() or "").strip()
+                    if not srv:
+                        return
+                    f_tv = cell.getClass().getDeclaredField("textView")
+                    f_tv.setAccessible(True)
+                    tv = f_tv.get(cell)
+                    if tv is None:
+                        return
+                    cur_txt = str(tv.getText() or "")
+                    if not cur_txt:
+                        return
+
+                    sec = str(s.getSecret() or "").lower()
+                    stype = str(s.getType() or "").upper()
+                    badge = ""
+                    if "SOCKS" in stype:
+                        badge = "SOCKS5"
+                    elif "WEB" in stype:
+                        badge = "WEB"
+                    elif sec.startswith("ee") or len(sec) > 32:
+                        badge = "TLS"
+                    elif sec.startswith("dd"):
+                        badge = "DD"
+
+                    flag = ""
+                    try:
+                        if dex.loaded:
+                            g_str = dex.call("pyResolveCountry", srv)
+                            if g_str and "{" in str(g_str):
+                                gd = json.loads(str(g_str))
+                                cc = gd.get("country_code", "")
+                                if cc and len(cc) == 2:
+                                    flag = "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in cc.upper())
+                    except Exception:
+                        pass
+
+                    prefix = f"{flag} " if flag and flag not in cur_txt else ""
+                    suffix = f" [{badge}]" if badge and f"[{badge}]" not in cur_txt else ""
+                    if prefix or suffix:
+                        tv.setText(f"{prefix}{cur_txt}{suffix}")
+                except Exception:
+                    pass
+
+            class _CellBadgeHook(MethodHook):
+                def after_hooked_method(self, param):
+                    _decorate_cell(param.thisObject)
+
+            hook = _CellBadgeHook()
+            for m in cell_jc.getDeclaredMethods():
+                m_name = str(m.getName())
+                if (m_name == "setProxy" and len(m.getParameterTypes()) == 1) or (m_name == "updateStatus" and len(m.getParameterTypes()) == 0):
+                    m.setAccessible(True)
+                    self.hook_method(m, hook)
+        except Exception as e:
+            self.log(f"_hook_proxy_cell_badges err: {e}")
+
+    def _register_realtime_observer(self):
+        try:
+            if getattr(self, "_rt_observer", None) is not None:
+                return
+            NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
+            acc = int(UserConfig.selectedAccount)
+            plugin = self
+
+            class _RtObserver(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
+                def didReceivedNotification(self, notif_id, account, args):
+                    try:
+                        if not bool(plugin.get_setting("realtime_enabled", True)):
+                            return
+                        if args is None or len(args) < 2:
+                            return
+                        did = int(args[0])
+                        msgs = args[1]
+                        if msgs is not None:
+                            plugin._handle_realtime_messages(int(account), did, msgs)
+                    except Exception:
+                        pass
+
+            obs = _RtObserver()
+            self._rt_observer = obs
+            self._rt_account = acc
+            nc = NotificationCenter.getInstance(acc)
+            nc.addObserver(obs, NotificationCenter.didReceiveNewMessages)
+        except Exception as e:
+            self.log(f"_register_realtime_observer err: {e}")
+
+    def _unregister_realtime_observer(self):
+        try:
+            obs = getattr(self, "_rt_observer", None)
+            if obs is not None:
+                NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
+                acc = getattr(self, "_rt_account", int(UserConfig.selectedAccount))
+                NotificationCenter.getInstance(acc).removeObserver(obs, NotificationCenter.didReceiveNewMessages)
+                self._rt_observer = None
+        except Exception:
+            pass
+
+    def _handle_realtime_messages(self, account, did, msgs_java):
+        try:
+            channels = self._get_channels_config()
+            if not channels:
+                return
+            mc = MessagesController.getInstance(account)
+            matched_ch = None
+            for ch in channels:
+                if not ch.get("enabled", True):
+                    continue
+                c_tok = str(ch.get("chat") or "").lstrip("@").lower()
+                if not c_tok:
+                    continue
+                try:
+                    if int(c_tok) == did:
+                        matched_ch = ch
+                        break
+                except Exception:
+                    pass
+                try:
+                    chat_obj = mc.getChat(jlong(-did if did < 0 else did))
+                    if chat_obj is not None:
+                        uname = str(getattr(chat_obj, "username", "") or "").lower()
+                        if uname and uname == c_tok:
+                            matched_ch = ch
+                            break
+                except Exception:
+                    pass
+            if matched_ch is None:
+                return
+
+            extracted = []
+            for m_obj in _iter_java_list(msgs_java):
+                tl_m = getattr(m_obj, "messageOwner", m_obj)
+                if tl_m is not None:
+                    extracted.extend(_extract_proxy_candidates_from_message(tl_m))
+            if not extracted:
+                return
+
+            extracted = self._filter_candidates_dead_and_host(extracted)
+            if not extracted:
+                return
+
+            def _rt_worker():
+                try:
+                    alive = _batch_check_candidates(extracted, timeout_ms=2500)
+                    if not alive:
+                        return
+                    if bool(self.get_setting("auto_add_enabled", False)) or bool(self.get_setting("auto_add_proxies", False)):
+                        links = [p.get("link") or p.get("url") for p in alive if (p.get("link") or p.get("url"))]
+                        if links and dex.loaded:
+                            dex.call("pyAddAllProxies", json.dumps(links))
+                            self._record_added_proxies(alive)
+                            self._enforce_proxy_limit()
+                            if bool(self.get_setting("auto_sort_by_ping", True)):
+                                self._sort_tg_proxies_by_ping(silent=True)
+                except Exception as ex:
+                    self.log(f"realtime worker err: {ex}")
+
+            threading.Thread(target=_rt_worker, daemon=True).start()
+        except Exception:
+            pass
 
     def _start_media_watchdog(self):
         if hasattr(self, "_media_watchdog_thread") and self._media_watchdog_thread and self._media_watchdog_thread.is_alive():
@@ -2580,19 +3488,42 @@ class Plugin(BasePlugin):
             last_switch_time = 0.0
             last_stat_time = 0.0
             last_auto_enable_time = 0.0
+            startup_time = time.time()
+            was_paused = False
+            resume_grace_until = 0.0
 
             while getattr(self, "_watchdog_running", False):
                 time.sleep(1.0)
                 try:
                     now = time.time()
-                    from org.telegram.messenger import SharedConfig
+                    from org.telegram.messenger import SharedConfig, ApplicationLoader
                     proxy_enabled = bool(SharedConfig.isProxyEnabled())
+
+                    is_paused = False
+                    try:
+                        is_paused = bool(ApplicationLoader.mainInterfacePaused)
+                    except Exception:
+                        pass
+                    if is_paused:
+                        was_paused = True
+                        no_conn_seconds = 0
+                        continue
+                    elif was_paused:
+                        was_paused = False
+                        resume_grace_until = now + 8.0
+                        no_conn_seconds = 0
+                        continue
 
                     # Auto-enable proxy & search when Telegram has no connection and proxy is OFF
                     if not proxy_enabled:
                         stalled_seconds = 0
                         last_bytes = -1
-                        if bool(self.get_setting("auto_enable_no_conn", True)) and not getattr(self, "_is_quick_searching", False):
+                        if (
+                            (now - startup_time >= 12.0)
+                            and (now >= resume_grace_until)
+                            and bool(self.get_setting("auto_enable_no_conn", True))
+                            and not getattr(self, "_is_quick_searching", False)
+                        ):
                             if now - last_auto_enable_time >= 60.0:
                                 conn_state = _call_dex("pyGetConnectionState")
                                 # 1 == ConnectionStateConnecting (has network, failing to reach DC directly)
@@ -2733,6 +3664,8 @@ class Plugin(BasePlugin):
                             run_on_ui_thread(
                                 lambda: BulletinHelper.show_info(L.g("auto_cleaned_dead", deleted, kept))
                             )
+                        if not aborted and bool(self.get_setting("auto_sort_by_ping", True)):
+                            self._sort_tg_proxies_by_ping(silent=True)
             except Exception as e:
                 self.log(f"Auto clean error: {e}")
             finally:
@@ -2799,8 +3732,98 @@ class Plugin(BasePlugin):
         self._last_results = results
         try:
             self.set_setting("last_scan_results", json.dumps(results))
+            self.set_setting("last_scan_time", int(time.time()))
         except Exception:
             pass
+        if results:
+            self._update_doomsday_cache(results)
+
+    def _get_doomsday_cache(self):
+        raw = self.get_setting("doomsday_proxy_cache", "{}")
+        now = int(time.time())
+        ttl_7d = 7 * 86400
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {}
+        cleaned = {}
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            last_alive = int(v.get("last_alive_ts") or 0)
+            if last_alive > 0 and (now - last_alive) < ttl_7d:
+                cleaned[k] = v
+        if len(cleaned) != len(data):
+            try:
+                self.set_setting("doomsday_proxy_cache", json.dumps(cleaned))
+            except Exception:
+                pass
+        return cleaned
+
+    def _save_doomsday_cache(self, cache):
+        try:
+            if len(cache) > 1500:
+                items = sorted(cache.items(), key=lambda kv: (int(kv[1].get("last_alive_ts", 0)), -int(kv[1].get("ping", 9999))), reverse=True)[:1500]
+                cache = dict(items)
+            self.set_setting("doomsday_proxy_cache", json.dumps(cache))
+        except Exception:
+            pass
+
+    def _update_doomsday_cache(self, proxies):
+        if not proxies:
+            return
+        now = int(time.time())
+        cache = self._get_doomsday_cache()
+        changed = False
+        for p in proxies:
+            if not isinstance(p, dict):
+                continue
+            srv = str(p.get("server") or "").strip().lower()
+            try:
+                prt = int(p.get("port") or 0)
+            except Exception:
+                prt = 0
+            link = str(p.get("link") or p.get("url") or "").strip()
+            if not srv or prt <= 0 or not link:
+                continue
+            key = f"{srv}:{prt}"
+            prev = cache.get(key, {})
+            entry = {
+                "server": srv,
+                "port": prt,
+                "link": link,
+                "type": str(p.get("type") or prev.get("type") or "mtproto"),
+                "secret": str(p.get("secret") or prev.get("secret") or ""),
+                "user": str(p.get("user") or prev.get("user") or ""),
+                "pass": str(p.get("pass") or prev.get("pass") or ""),
+                "ping": int(p.get("ping") or prev.get("ping") or 0),
+                "country_code": str(p.get("country_code") or prev.get("country_code") or ""),
+                "flag": str(p.get("flag") or p.get("country_flag") or prev.get("flag") or ""),
+                "first_seen_ts": int(prev.get("first_seen_ts") or now),
+                "last_alive_ts": now,
+            }
+            cache[key] = entry
+            changed = True
+        if changed:
+            self._save_doomsday_cache(cache)
+
+    def _get_doomsday_candidates(self, only_tls=False):
+        cache = self._get_doomsday_cache()
+        if not cache:
+            return []
+        vals = sorted(
+            cache.values(),
+            key=lambda x: (int(x.get("last_alive_ts", 0)), -int(x.get("ping", 9999) or 9999)),
+            reverse=True,
+        )
+        if only_tls:
+            vals = [
+                c for c in vals
+                if "socks" not in str(c.get("type", "")).lower()
+                and int(c.get("port") or 0) == 443
+                and (str(c.get("secret", "")).lower().startswith("ee") or len(str(c.get("secret", ""))) > 32)
+            ]
+        return vals
 
     DEFAULT_BASE_CHANNELS = [
         {"url": "https://t.me/webproxy", "flag": 1},
@@ -2826,33 +3849,34 @@ class Plugin(BasePlugin):
     def _preload_remote_configs(self):
         def _bg():
             # 1. Base channels
-            try:
-                urls = [
-                    "https://raw.githubusercontent.com/MaxExteraPlugins/proxy_manager/main/base_proxy.json",
-                    "https://github.com/MaxExteraPlugins/proxy_manager/raw/main/base_proxy.json",
-                ]
-                for url in urls:
-                    try:
-                        text = _fetch_url_text(url)
-                        if text:
-                            data = _safe_json_loads(text)
-                            if data:
-                                chs = data.get("base_channels", [])
-                                if chs and isinstance(chs, list):
-                                    self.set_setting("cached_base_channels", json.dumps(chs))
-                                    if not self.get_setting("channels_customized", False):
-                                        new_cfg = []
-                                        for t in chs:
-                                            p = _parse_channel_token(t)
-                                            if p and not any(c.get("chat") == p["chat"] and c.get("topic_id") == p["topic_id"] for c in new_cfg):
-                                                new_cfg.append(p)
-                                        if new_cfg:
-                                            self.set_setting("channels_config", json.dumps(new_cfg))
-                                    break
-                    except Exception as e:
-                        self.log(f"Base channels fetch error for {url}: {e}")
-            except Exception as e:
-                self.log(f"Preload base channels error: {e}")
+            if bool(self.get_setting("auto_update_sources", True)):
+                try:
+                    urls = [
+                        "https://raw.githubusercontent.com/MaxExteraPlugins/proxy_manager/main/base_proxy.json",
+                        "https://github.com/MaxExteraPlugins/proxy_manager/raw/main/base_proxy.json",
+                    ]
+                    for url in urls:
+                        try:
+                            text = _fetch_url_text(url)
+                            if text:
+                                data = _safe_json_loads(text)
+                                if data:
+                                    chs = data.get("base_channels", [])
+                                    if chs and isinstance(chs, list):
+                                        self.set_setting("cached_base_channels", json.dumps(chs))
+                                        if not self.get_setting("channels_customized", False):
+                                            new_cfg = []
+                                            for t in chs:
+                                                p = _parse_channel_token(t)
+                                                if p and not any(c.get("chat") == p["chat"] and c.get("topic_id") == p["topic_id"] for c in new_cfg):
+                                                    new_cfg.append(p)
+                                            if new_cfg:
+                                                self.set_setting("channels_config", json.dumps(new_cfg))
+                                        break
+                        except Exception as e:
+                            self.log(f"Base channels fetch error for {url}: {e}")
+                except Exception as e:
+                    self.log(f"Preload base channels error: {e}")
 
             # 2. Sponsors
             try:
@@ -2942,6 +3966,7 @@ class Plugin(BasePlugin):
         return depth_map.get(depth_idx, 1)
 
     def _show_loading_dialog(self, act):
+        self._scan_minimized = False
         def show():
             try:
                 alert_type = getattr(AlertDialogBuilder, "ALERT_TYPE_LOADING", None)
@@ -2950,24 +3975,47 @@ class Plugin(BasePlugin):
                 else:
                     builder = AlertDialogBuilder(act)
                 builder.set_title(L.g("scan_progress_title"))
+                init_msg = getattr(self, "_last_progress_message", None) or L.g("scan_progress_title")
+                try:
+                    builder.set_message(init_msg)
+                except Exception:
+                    pass
+                builder.set_neutral_button(L.g("minimize"), lambda bld, w: self._minimize_scan(bld))
                 builder.set_negative_button(L.g("cancel"), lambda bld, w: self._cancel_check(bld))
                 dialog = builder.show()
-                try:
-                    dialog.set_progress(self._progress)
-                except Exception:
-                    pass
-                try:
-                    dialog.setCancelable(False)
-                except Exception:
-                    pass
                 self._loading_dialog = dialog
                 self._loading_builder = builder
+                try:
+                    raw = dialog.get_dialog() if hasattr(dialog, "get_dialog") else dialog
+                    if hasattr(dialog, "set_progress"):
+                        dialog.set_progress(self._progress)
+                    if raw and hasattr(raw, "setProgress"):
+                        raw.setProgress(self._progress)
+                    if raw and hasattr(raw, "setCancelable"):
+                        raw.setCancelable(False)
+                    elif hasattr(dialog, "setCancelable"):
+                        dialog.setCancelable(False)
+                except Exception:
+                    pass
             except Exception as e:
                 self.log(f"Error showing loading dialog: {e}")
         run_on_ui_thread(show)
 
+    def _minimize_scan(self, dialog):
+        self._scan_minimized = True
+        try:
+            if dialog:
+                dialog.dismiss()
+        except Exception:
+            pass
+        self._loading_dialog = None
+        self._loading_builder = None
+        BulletinHelper.show_info(L.g("scan_minimized"))
+
     def _cancel_check(self, dialog):
         self._cancel_scan = True
+        self._is_scanning = False
+        self._scan_token = getattr(self, "_scan_token", 0) + 1
         try:
             if dialog:
                 dialog.dismiss()
@@ -2979,26 +4027,26 @@ class Plugin(BasePlugin):
 
     def _set_progress(self, percent, message):
         self._progress = max(0, min(int(percent), 100))
+        self._last_progress_message = message
         def update():
             try:
-                if self._loading_dialog:
+                dlg = self._loading_dialog
+                if dlg:
+                    raw = dlg.get_dialog() if hasattr(dlg, "get_dialog") else dlg
                     try:
-                        self._loading_dialog.set_progress(self._progress)
+                        if hasattr(dlg, "set_progress"):
+                            dlg.set_progress(self._progress)
+                        elif hasattr(dlg, "setProgress"):
+                            dlg.setProgress(self._progress)
+                        if raw and hasattr(raw, "setProgress"):
+                            raw.setProgress(self._progress)
                     except Exception:
                         pass
                     try:
-                        self._loading_dialog.set_message(message)
-                    except Exception:
-                        try:
-                            self._loading_builder.set_message(message)
-                        except Exception:
-                            pass
-                    try:
-                        tv = getattr(self._loading_dialog, "messageTextView", None)
-                        if tv is None and hasattr(self._loading_dialog, "getMessageTextView"):
-                            tv = self._loading_dialog.getMessageTextView()
-                        if tv is not None:
-                            tv.setText(message)
+                        if raw and hasattr(raw, "setMessage"):
+                            raw.setMessage(message)
+                        elif hasattr(dlg, "set_message"):
+                            dlg.set_message(message)
                     except Exception:
                         pass
             except Exception:
@@ -3081,6 +4129,660 @@ class Plugin(BasePlugin):
         (12, "12 сек"),
         (15, "15 сек"),
     ]
+
+    def _pick_int_setting(self, key, title, choices, fmt_fn, *args):
+        view = args[0] if args else None
+        act, _ = _get_context_and_fragment(view)
+        if not act:
+            act = _get_act()
+        if not act:
+            return
+        b = AlertDialogBuilder(act)
+        b.set_title(title)
+        labels = [fmt_fn(v) for v in choices]
+        plugin = self
+
+        def on_pick(d, which):
+            d.dismiss()
+            if 0 <= which < len(choices):
+                plugin.set_setting(key, int(choices[which]))
+                try:
+                    from client_utils import get_last_fragment
+                    f = get_last_fragment()
+                    if f and hasattr(f, "rebuildUI"):
+                        f.rebuildUI()
+                except Exception:
+                    pass
+
+        b.set_items(labels, on_pick)
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
+
+    def _pick_str_setting(self, key, title, choices, on_done=None, *args):
+        view = args[0] if args else None
+        act, _ = _get_context_and_fragment(view)
+        if not act:
+            act = _get_act()
+        if not act:
+            return
+        b = AlertDialogBuilder(act)
+        b.set_title(title)
+        labels = [c[1] for c in choices]
+        plugin = self
+
+        def on_pick(d, which):
+            d.dismiss()
+            if 0 <= which < len(choices):
+                plugin.set_setting(key, choices[which][0])
+                if on_done:
+                    try:
+                        on_done()
+                    except Exception:
+                        pass
+                try:
+                    from client_utils import get_last_fragment
+                    f = get_last_fragment()
+                    if f and hasattr(f, "rebuildUI"):
+                        f.rebuildUI()
+                except Exception:
+                    pass
+
+        b.set_items(labels, on_pick)
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
+
+    def _get_network_profiles(self):
+        raw = self.get_setting("network_profiles", "[]")
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_network_profiles(self, profiles):
+        try:
+            self.set_setting("network_profiles", json.dumps(profiles))
+        except Exception:
+            pass
+
+    def _apply_wizard_profile_settings(self):
+        list_mode = str(self.get_setting("wizard_list_mode", "both"))
+        uses_vpn = bool(self.get_setting("wizard_uses_vpn", False))
+        conn_type = str(self.get_setting("wizard_conn_type", "mixed"))
+        single_list = list_mode in ("black", "white")
+        single_conn = conn_type in ("wifi", "mobile")
+        if single_list and (not uses_vpn) and single_conn:
+            self.set_setting("strikes_limit", 2)
+        else:
+            self.set_setting("strikes_limit", 4)
+
+    def _calibrate_current_network(self, net_type, list_mode, vpn_on, label="", on_done=None):
+        plugin = self
+
+        def worker():
+            tested = 0
+            alive = 0
+            avg_ping = 0
+            try:
+                proxies = plugin._get_current_telegram_proxies()
+                if not proxies and getattr(plugin, "_last_results", None):
+                    proxies = list(plugin._last_results[:10])
+                sample = proxies[:10] if proxies else []
+                tested = len(sample)
+                if sample:
+                    res = _batch_check_candidates(sample, timeout_ms=2500)
+                    alive = len(res)
+                    if alive > 0:
+                        avg_ping = int(sum(int(p.get("ping", 0)) for p in res) / alive)
+                        for p in res:
+                            plugin._record_proxy_stat(p, success=True)
+            except Exception as e:
+                plugin.log(f"calibrate err: {e}")
+
+            top_ports = []
+            top_protos = []
+            try:
+                if alive > 0:
+                    p_counts = {}
+                    pr_counts = {}
+                    for p in res:
+                        prt = str(p.get("port") or "")
+                        if prt:
+                            p_counts[prt] = p_counts.get(prt, 0) + 1
+                        feat = plugin._extract_proxy_features(p)
+                        if feat and feat.get("proto"):
+                            pr_counts[feat["proto"]] = pr_counts.get(feat["proto"], 0) + 1
+                    top_ports = [k for k, _ in sorted(p_counts.items(), key=lambda x: x[1], reverse=True)[:3]]
+                    top_protos = [k for k, _ in sorted(pr_counts.items(), key=lambda x: x[1], reverse=True)[:2]]
+            except Exception:
+                pass
+
+            profiles = plugin._get_network_profiles()
+            profiles.append({
+                "label": label or f"Сеть #{len(profiles) + 1}",
+                "net": net_type,
+                "list_mode": list_mode,
+                "vpn": bool(vpn_on),
+                "tested_count": tested,
+                "alive_count": alive,
+                "avg_ping": avg_ping,
+                "top_ports": top_ports,
+                "top_protos": top_protos,
+                "ts": int(time.time()),
+            })
+            plugin._save_network_profiles(profiles)
+            if on_done:
+                run_on_ui_thread(lambda: on_done(tested, alive, avg_ping))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_add_network_profile_dialog(self, view=None):
+        act, _ = _get_context_and_fragment(view)
+        if not act:
+            act = _get_act()
+        if not act:
+            return
+        plugin = self
+        st = {"net": "wifi", "list_mode": "both", "vpn": False}
+
+        def ask_vpn():
+            b3 = AlertDialogBuilder(act)
+            b3.set_title("Шаг 3/3: VPN включён?")
+            b3.set_items(["Без VPN", "С VPN"], lambda d, w: (
+                d.dismiss(),
+                st.update({"vpn": (w == 1)}),
+                BulletinHelper.show_info("Анализирую сеть и прокси..."),
+                plugin._calibrate_current_network(
+                    st["net"], st["list_mode"], st["vpn"],
+                    on_done=lambda t, a, p: (
+                        BulletinHelper.show_success(f"Профиль добавлен ({a}/{t} ок, ~{p} мс)"),
+                        self._rebuild_settings_ui(),
+                    ),
+                ),
+            ))
+            b3.set_negative_button(L.g("cancel"), lambda d, w: d.dismiss())
+            b3.show()
+
+        def ask_list():
+            b2 = AlertDialogBuilder(act)
+            b2.set_title("Шаг 2/3: Какие списки работают?")
+            opts = [("black", "Только Чёрные"), ("white", "Только Белые"), ("both", "И Чёрные, и Белые"), ("unknown", "Не знаю")]
+            b2.set_items([o[1] for o in opts], lambda d, w: (d.dismiss(), st.update({"list_mode": opts[w][0]}), ask_vpn()))
+            b2.set_negative_button(L.g("cancel"), lambda d, w: d.dismiss())
+            b2.show()
+
+        b1 = AlertDialogBuilder(act)
+        b1.set_title("Шаг 1/3: Тип сети")
+        b1.set_items(["Wi-Fi", "Мобильная сеть"], lambda d, w: (d.dismiss(), st.update({"net": "wifi" if w == 0 else "mobile"}), ask_list()))
+        b1.set_negative_button(L.g("cancel"), lambda d, w: d.dismiss())
+        b1.show()
+
+    def _on_network_profile_click(self, idx_p, view=None):
+        act, _ = _get_context_and_fragment(view)
+        if not act:
+            act = _get_act()
+        if not act:
+            return
+        profiles = self._get_network_profiles()
+        if not (0 <= idx_p < len(profiles)):
+            return
+        prof = profiles[idx_p]
+        plugin = self
+        b = AlertDialogBuilder(act)
+        b.set_title(prof.get("label", f"Профиль #{idx_p + 1}"))
+        b.set_items(["Перекалибровать сейчас", "Удалить профиль"], lambda d, w: (
+            d.dismiss(),
+            (
+                BulletinHelper.show_info("Калибрую сеть..."),
+                plugin._calibrate_current_network(
+                    prof.get("net", "wifi"), prof.get("list_mode", "both"), prof.get("vpn", False),
+                    label=prof.get("label", ""),
+                    on_done=lambda t, a, p: (BulletinHelper.show_success(f"Обновлено: {a}/{t} ок"), plugin._rebuild_settings_ui()),
+                ),
+            ) if w == 0 else (
+                profiles.pop(idx_p),
+                plugin._save_network_profiles(profiles),
+                plugin._rebuild_settings_ui(),
+                BulletinHelper.show_info("Профиль удалён"),
+            ),
+        ))
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
+
+    def _rebuild_settings_ui(self):
+        def _do_rebuild():
+            try:
+                from client_utils import get_last_fragment
+                f = get_last_fragment()
+                if f is not None and hasattr(f, "rebuildUI"):
+                    f.rebuildUI()
+            except Exception:
+                pass
+        try:
+            run_on_ui_thread(_do_rebuild)
+        except Exception:
+            pass
+
+    def _open_setup_wizard(self, start_step=None, act_arg=None):
+        if getattr(self, "_wizard_dialog_open", False):
+            return
+        act, _ = _get_context_and_fragment(act_arg)
+        if not act:
+            act = _get_act()
+        if not act:
+            return
+
+        try:
+            Dialog = jclass("android.app.Dialog")
+            R_android = jclass("android.R$style")
+            FrameLayout = jclass("android.widget.FrameLayout")
+            LinearLayout = jclass("android.widget.LinearLayout")
+            ScrollView = jclass("android.widget.ScrollView")
+            TextView = jclass("android.widget.TextView")
+            EditText = jclass("android.widget.EditText")
+            GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+            ValueAnimator = jclass("android.animation.ValueAnimator")
+            ArgbEvaluator = jclass("android.animation.ArgbEvaluator")
+            DecelerateInterpolator = jclass("android.view.animation.DecelerateInterpolator")
+            Gravity = jclass("android.view.Gravity")
+            TypedValue = jclass("android.util.TypedValue")
+            Color = jclass("android.graphics.Color")
+            LayoutHelper = jclass("org.telegram.ui.Components.LayoutHelper")
+            dp = AndroidUtilities.dp
+
+            dlg = Dialog(act, R_android.Theme_Black_NoTitleBar_Fullscreen)
+            self._wizard_dialog_open = True
+            self._wizard_dlg = dlg
+
+            root = FrameLayout(act)
+            bg_drawable = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                [Color.parseColor("#070B14"), Color.parseColor("#0F1B33"), Color.parseColor("#141029")],
+            )
+            root.setBackground(bg_drawable)
+
+            # Smooth Windows-OOBE-like ambient gradient shimmer
+            try:
+                ev = ArgbEvaluator()
+                c1_a, c1_b = Color.parseColor("#060913"), Color.parseColor("#112142")
+                c2_a, c2_b = Color.parseColor("#0D172B"), Color.parseColor("#1B1438")
+                c3_a, c3_b = Color.parseColor("#120E24"), Color.parseColor("#091526")
+                anim = ValueAnimator.ofFloat([0.0, 1.0])
+                anim.setDuration(4200)
+                anim.setRepeatCount(ValueAnimator.INFINITE)
+                anim.setRepeatMode(ValueAnimator.REVERSE)
+
+                class _GradUpdate(dynamic_proxy(ValueAnimator.AnimatorUpdateListener)):
+                    def onAnimationUpdate(self, va):
+                        try:
+                            t = float(va.getAnimatedValue())
+                            col1 = int(ev.evaluate(t, c1_a, c1_b))
+                            col2 = int(ev.evaluate(t, c2_a, c2_b))
+                            col3 = int(ev.evaluate(t, c3_a, c3_b))
+                            bg_drawable.setColors([col1, col2, col3])
+                        except Exception:
+                            pass
+
+                anim.addUpdateListener(_GradUpdate())
+                anim.start()
+            except Exception:
+                anim = None
+
+            content_wrap = LinearLayout(act)
+            content_wrap.setOrientation(LinearLayout.VERTICAL)
+            content_wrap.setGravity(Gravity.CENTER)
+            content_wrap.setPadding(dp(26), dp(36), dp(26), dp(36))
+
+            scroll = ScrollView(act)
+            scroll.setFillViewport(True)
+            scroll.addView(content_wrap, FrameLayout.LayoutParams(-1, -1))
+            root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+
+            # Top-left "Back" button
+            View = jclass("android.view.View")
+            back_tv = TextView(act)
+            back_tv.setText("← Назад")
+            back_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
+            back_tv.setTextColor(Color.parseColor("#B3FFFFFF"))
+            back_tv.setPadding(dp(16), dp(14), dp(16), dp(14))
+            back_tv.setVisibility(View.GONE)
+            root.addView(back_tv, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.LEFT, 8, 12, 0, 0))
+
+            # Top-right "Later" button
+            later_tv = TextView(act)
+            later_tv.setText("Позже")
+            later_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
+            later_tv.setTextColor(Color.parseColor("#99FFFFFF"))
+            later_tv.setPadding(dp(16), dp(14), dp(16), dp(14))
+
+            _closing = [False]
+
+            def _stop_anims():
+                try:
+                    content_wrap.animate().cancel()
+                except Exception:
+                    pass
+                try:
+                    if anim is not None:
+                        anim.removeAllUpdateListeners()
+                        anim.cancel()
+                except Exception:
+                    pass
+
+            def _close_wizard():
+                if _closing[0]:
+                    return
+                _closing[0] = True
+                self._wizard_dialog_open = False
+                _stop_anims()
+                try:
+                    if dlg.isShowing():
+                        dlg.dismiss()
+                except Exception:
+                    pass
+
+            later_tv.setOnClickListener(OnClickListener(lambda _v: _close_wizard()))
+            root.addView(later_tv, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.RIGHT, 0, 12, 8, 0))
+
+            class _OnDismiss(dynamic_proxy(jclass("android.content.DialogInterface$OnDismissListener"))):
+                def onDismiss(self, _d):
+                    self._wizard_dialog_open = False
+                    self._wizard_dlg = None
+                    self._wizard_dismiss_listener = None
+                    _stop_anims()
+                    try:
+                        AndroidUtilities.runOnUIThread(_make_runnable(self._rebuild_settings_ui), 120)
+                    except Exception:
+                        pass
+
+            self._wizard_dismiss_listener = _OnDismiss()
+            dlg.setOnDismissListener(self._wizard_dismiss_listener)
+            dlg.setContentView(root)
+            dlg.show()
+
+            plugin = self
+            interp = DecelerateInterpolator()
+
+            def _swap_content(build_fn):
+                def _do():
+                    content_wrap.removeAllViews()
+                    build_fn()
+                    content_wrap.setAlpha(0.0)
+                    content_wrap.setTranslationY(float(dp(12)))
+                    content_wrap.animate().alpha(1.0).translationY(0.0).setDuration(350).setInterpolator(interp).start()
+                if content_wrap.getChildCount() > 0:
+                    content_wrap.animate().alpha(0.0).setDuration(220).withEndAction(_make_runnable(_do)).start()
+                else:
+                    _do()
+
+            def _make_title(txt):
+                tv = TextView(act)
+                tv.setText(txt)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 23)
+                tv.setTextColor(Color.WHITE)
+                tv.setGravity(Gravity.CENTER)
+                try:
+                    tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+                except Exception:
+                    pass
+                return tv
+
+            def _make_sub(txt):
+                tv = TextView(act)
+                tv.setText(txt)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5)
+                tv.setTextColor(Color.parseColor("#B3FFFFFF"))
+                tv.setGravity(Gravity.CENTER)
+                return tv
+
+            def _make_choice_btn(txt, accent=False, on_tap=None):
+                btn = TextView(act)
+                btn.setText(txt)
+                btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5)
+                btn.setTextColor(Color.WHITE)
+                btn.setGravity(Gravity.CENTER)
+                btn.setPadding(dp(18), dp(14), dp(18), dp(14))
+                shape = GradientDrawable()
+                shape.setCornerRadius(float(dp(14)))
+                if accent:
+                    shape.setColor(Color.parseColor("#2B7DE9"))
+                else:
+                    shape.setColor(Color.parseColor("#1FFFFFFF"))
+                    shape.setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                btn.setBackground(shape)
+                try:
+                    btn.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+                except Exception:
+                    pass
+                if on_tap:
+                    btn.setOnClickListener(OnClickListener(lambda _v: on_tap()))
+                return btn
+
+            step_history = []
+            current_step = [None]
+            cal_state = {"queue": None, "idx": -1}
+
+            def _update_back_btn():
+                try:
+                    has_back = bool(step_history) or (cal_state["queue"] is not None and cal_state["idx"] >= 0) or (current_step[0] is not None and current_step[0] > 1)
+                    back_tv.setVisibility(View.VISIBLE if has_back else View.GONE)
+                except Exception:
+                    pass
+
+            def _go_back():
+                if cal_state["queue"] is not None and cal_state["idx"] >= 0:
+                    if cal_state["idx"] > 0:
+                        _run_cal_step(cal_state["queue"], cal_state["idx"] - 1)
+                        return
+                    else:
+                        cal_state["queue"] = None
+                        cal_state["idx"] = -1
+                        _go_step(4, push_history=False)
+                        return
+                if step_history:
+                    prev_id = step_history.pop()
+                    _go_step(prev_id, push_history=False)
+                else:
+                    fallback_prev = {11: 1, 2: 1, 3: 2, 4: 3, 50: 4, 51: 50, 52: 50, 53: 52, 6: 53, 61: 6, 7: 6}.get(current_step[0])
+                    if fallback_prev is not None:
+                        _go_step(fallback_prev, push_history=False)
+                    else:
+                        _update_back_btn()
+
+            back_tv.setOnClickListener(OnClickListener(lambda _v: _go_back()))
+
+            def _go_step(step_id, push_history=True):
+                cal_state["queue"] = None
+                cal_state["idx"] = -1
+                if push_history and current_step[0] is not None and current_step[0] != 0 and current_step[0] != step_id:
+                    step_history.append(current_step[0])
+                current_step[0] = int(step_id)
+                _update_back_btn()
+                plugin.set_setting("setup_step", int(step_id))
+                if step_id == 0:
+                    def _intro():
+                        t = _make_title("Давайте настроим всё под вас")
+                        t.setAlpha(0.0)
+                        t.setTranslationY(float(dp(14)))
+                        content_wrap.addView(t, LayoutHelper.createLinear(-1, -2))
+                        t.animate().alpha(1.0).translationY(0.0).setDuration(900).setInterpolator(interp).start()
+                        def _next():
+                            time.sleep(2.1)
+                            run_on_ui_thread(lambda: _go_step(1) if getattr(plugin, "_wizard_dialog_open", False) else None)
+                        threading.Thread(target=_next, daemon=True).start()
+                    _swap_content(_intro)
+                elif step_id == 1:
+                    def _s1():
+                        content_wrap.addView(_make_title("Какой режим вам больше нравится?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 12))
+                        content_wrap.addView(_make_sub("Выберите удобный способ хранения прокси"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 26))
+                        content_wrap.addView(_make_choice_btn("Несколько рабочих прокси за пазухой", True, lambda: (plugin.set_setting("proxy_limit_enabled", True), _go_step(11))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 12))
+                        content_wrap.addView(_make_choice_btn("Собирать все рабочие прокси", False, lambda: (plugin.set_setting("proxy_limit_enabled", False), _go_step(2))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s1)
+                elif step_id == 11:
+                    def _s11():
+                        content_wrap.addView(_make_title("Сколько прокси хотите?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        cur_lim = int(plugin.get_setting("proxy_max_count", 30))
+                        val_tv = _make_sub(f"Выбрано: {cur_lim} прокси")
+                        content_wrap.addView(val_tv, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 18))
+                        try:
+                            from com.exteragram.messenger.preferences.components import AltSeekbar
+                            class _WizDrag(dynamic_proxy(AltSeekbar.OnDrag)):
+                                def run(self, val):
+                                    v = max(5, min(300, int(val)))
+                                    plugin.set_setting("proxy_max_count", v)
+                                    val_tv.setText(f"Выбрано: {v} прокси")
+                            sb = AltSeekbar(act, _WizDrag(), 5, 300, "Макс. прокси", "5", "300")
+                            sb.setProgress(float(cur_lim))
+                            sb_bg = GradientDrawable()
+                            sb_bg.setCornerRadius(float(dp(14)))
+                            sb_bg.setColor(Color.parseColor("#E6FFFFFF"))
+                            sb.setBackground(sb_bg)
+                            content_wrap.addView(sb, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        except Exception:
+                            pass
+                        content_wrap.addView(_make_choice_btn("Далее", True, lambda: _go_step(2)), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s11)
+                elif step_id == 2:
+                    def _s2():
+                        content_wrap.addView(_make_title("Работают ли у вас Белые Списки?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Нужно для точного подбора типов прокси"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        for key, lbl in [("black", "Нет, только Чёрные"), ("both", "И Чёрные, и Белые"), ("white", "Да, только Белые"), ("unknown", "Сам не знаю")]:
+                            content_wrap.addView(_make_choice_btn(lbl, False, lambda k=key: (plugin.set_setting("wizard_list_mode", k), _go_step(3))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                    _swap_content(_s2)
+                elif step_id == 3:
+                    def _s3():
+                        content_wrap.addView(_make_title("Используете ли вы VPN?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("Да", False, lambda: (plugin.set_setting("wizard_uses_vpn", True), _go_step(4))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 12))
+                        content_wrap.addView(_make_choice_btn("Нет, только ТГ прокси", False, lambda: (plugin.set_setting("wizard_uses_vpn", False), _go_step(4))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s3)
+                elif step_id == 4:
+                    def _s4():
+                        content_wrap.addView(_make_title("Какой тип подключения у вас?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        for key, lbl in [("wifi", "Wi-Fi"), ("mobile", "Мобильная сеть"), ("mixed", "Переключаюсь, всегда разная")]:
+                            content_wrap.addView(_make_choice_btn(lbl, False, lambda k=key: (plugin.set_setting("wizard_conn_type", k), plugin._apply_wizard_profile_settings(), _start_calibration_queue())), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                    _swap_content(_s4)
+                elif step_id == 50:
+                    def _s50():
+                        content_wrap.addView(_make_title("Автопереподключение прокси"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Автоматически искать и переключать рабочий прокси при проблемах со связью?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("Да, включить (рекомендуется)", True, lambda: (plugin.set_setting("auto_switch_enabled", True), plugin.set_setting("auto_connect_on_enable", True), _go_step(51))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Нет, только вручную", False, lambda: (plugin.set_setting("auto_switch_enabled", False), _go_step(52))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s50)
+                elif step_id == 51:
+                    def _s51():
+                        content_wrap.addView(_make_title("Когда переподключать?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("При потере связи и зависании медиа (рекомендуется)", True, lambda: (plugin.set_setting("auto_enable_no_conn", True), plugin.set_setting("auto_switch_media", True), _go_step(52))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Только при потере соединения", False, lambda: (plugin.set_setting("auto_enable_no_conn", True), plugin.set_setting("auto_switch_media", False), _go_step(52))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Только при зависании медиа", False, lambda: (plugin.set_setting("auto_enable_no_conn", False), plugin.set_setting("auto_switch_media", True), _go_step(52))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s51)
+                elif step_id == 52:
+                    def _s52():
+                        content_wrap.addView(_make_title("Режим судного дня"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Есть ли в вашем регионе частые блокировки? В этом режиме все найденные рабочие прокси хранятся в кэше до 7 дней без ответа на случай, если каналы перестанут открываться."), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("Да, включить дополнительные гарантии", True, lambda: (plugin.set_setting("doomsday_mode_enabled", True), _go_step(53))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Нет, обычный режим", False, lambda: (plugin.set_setting("doomsday_mode_enabled", False), _go_step(53))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s52)
+                elif step_id == 53:
+                    def _s53():
+                        content_wrap.addView(_make_title("Обновления"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Автоматически обновлять рекомендуемые базы каналов и источников прокси?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("Да, обновлять автоматически (рекомендуется)", True, lambda: (plugin.set_setting("auto_update_sources", True), _go_step(6))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Нет, обновлять вручную", False, lambda: (plugin.set_setting("auto_update_sources", False), _go_step(6))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s53)
+                elif step_id == 6:
+                    def _s6():
+                        content_wrap.addView(_make_title("Отлично! Откуда брать прокси?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("Рекомендуемые каналы", True, lambda: _go_step(7)), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 12))
+                        content_wrap.addView(_make_choice_btn("У меня есть свои источники", False, lambda: _go_step(61)), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s6)
+                elif step_id == 61:
+                    def _s61():
+                        content_wrap.addView(_make_title("Укажите ваши источники"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Вставьте ссылки на каналы, чаты или GitHub по одной в строке"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 16))
+                        ed = EditText(act)
+                        ed.setHint("@channel\nhttps://t.me/...\nhttps://github.com/...")
+                        ed.setTextColor(Color.WHITE)
+                        ed.setHintTextColor(Color.parseColor("#80FFFFFF"))
+                        ed.setMinLines(4)
+                        ed.setMaxLines(7)
+                        ed.setPadding(dp(14), dp(12), dp(14), dp(12))
+                        ed_bg = GradientDrawable()
+                        ed_bg.setCornerRadius(float(dp(12)))
+                        ed_bg.setColor(Color.parseColor("#1AFFFFFF"))
+                        ed_bg.setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                        ed.setBackground(ed_bg)
+                        content_wrap.addView(ed, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 14))
+
+                        def _save_sources_and_next():
+                            raw_txt = str(ed.getText() or "").strip()
+                            tokens = []
+                            for ln in re.split(r"[\n,;]+", raw_txt):
+                                parsed = _parse_channel_token(ln)
+                                if parsed:
+                                    tokens.append(parsed)
+                            if tokens:
+                                plugin._set_channels_config(tokens)
+                            _go_step(7)
+
+                        content_wrap.addView(_make_choice_btn("Сохранить и продолжить", True, _save_sources_and_next), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Перейти в Telegram (скопировать ссылки)", False, lambda: _close_wizard()), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s61)
+                elif step_id == 7:
+                    def _s7():
+                        content_wrap.addView(_make_title("Готово!"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Proxy Manager настроен под вашу сеть. Вы всегда можете изменить параметры в настройках плагина."), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 26))
+                        content_wrap.addView(_make_choice_btn("Открыть настройки", True, lambda: (plugin.set_setting("setup_completed", True), plugin.set_setting("setup_step", 7), _close_wizard())), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s7)
+
+            def _start_calibration_queue():
+                conn_t = str(plugin.get_setting("wizard_conn_type", "mixed"))
+                uses_vpn = bool(plugin.get_setting("wizard_uses_vpn", False))
+                nets = ["wifi"] if conn_t == "wifi" else (["mobile"] if conn_t == "mobile" else ["wifi", "mobile"])
+                vpns = [True, False] if uses_vpn else [False]
+                queue = []
+                for v in vpns:
+                    for n in nets:
+                        queue.append((n, v))
+                _run_cal_step(queue, 0)
+
+            def _run_cal_step(queue, idx_q):
+                if idx_q >= len(queue):
+                    cal_state["queue"] = None
+                    cal_state["idx"] = -1
+                    _go_step(50, push_history=False)
+                    return
+                cal_state["queue"] = queue
+                cal_state["idx"] = idx_q
+                _update_back_btn()
+                net_t, vpn_on = queue[idx_q]
+                net_lbl = "Wi-Fi" if net_t == "wifi" else "мобильную сеть"
+                vpn_lbl = " и включите VPN" if vpn_on else (" и выключите VPN" if bool(plugin.get_setting("wizard_uses_vpn", False)) else "")
+
+                def _cal_ui():
+                    content_wrap.addView(_make_title("Давайте настроимся!"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                    content_wrap.addView(_make_sub(f"Шаг {idx_q + 1} из {len(queue)}: включите {net_lbl}{vpn_lbl}"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 24))
+                    status_tv = _make_sub("")
+                    content_wrap.addView(status_tv, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 16))
+
+                    def _on_done_tap():
+                        status_tv.setText("Анализирую сеть и прокси...")
+                        plugin._calibrate_current_network(
+                            net_t,
+                            str(plugin.get_setting("wizard_list_mode", "both")),
+                            vpn_on,
+                            on_done=lambda t, a, p: _run_cal_step(queue, idx_q + 1),
+                        )
+
+                    content_wrap.addView(_make_choice_btn("Сделал", True, _on_done_tap), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                    content_wrap.addView(_make_choice_btn("Пропустить", False, lambda: _run_cal_step(queue, idx_q + 1)), LayoutHelper.createLinear(-1, -2))
+
+                _swap_content(_cal_ui)
+
+            init_step = int(start_step) if start_step is not None else int(self.get_setting("setup_step", 0))
+            _go_step(init_step)
+        except Exception as e:
+            self._wizard_dialog_open = False
+            self.log(f"_open_setup_wizard err: {e}")
 
     def _format_interval(self, mins):
         try:
@@ -3652,6 +5354,62 @@ class Plugin(BasePlugin):
             self.log(f"get_smart_scores_dict error: {e}")
         return scores
 
+    def _prioritize_candidates_smart(self, candidates, prefer_ports=None, prefer_protos=None):
+        """Reorder candidates by smart score and optional preferred ports/protocols without dropping any."""
+        if not candidates or not bool(self.get_setting("smart_analysis_enabled", True)):
+            return list(candidates)
+        stats = self._get_smart_stats()
+        p_ports = set(str(x) for x in (prefer_ports or []))
+        p_protos = set(str(x) for x in (prefer_protos or []))
+
+        def _rank(c):
+            sc = self._calculate_smart_score(c, stats=stats)
+            feat = self._extract_proxy_features(c) or {}
+            boost = 0.0
+            if p_ports and str(feat.get("port", "")) in p_ports:
+                boost += 2.0
+            if p_protos and str(feat.get("proto", "")) in p_protos:
+                boost += 1.5
+            return sc + boost
+
+        return sorted(candidates, key=_rank, reverse=True)
+
+    def _record_channel_stat(self, ch_item, alive_count):
+        if not bool(self.get_setting("smart_analysis_enabled", True)):
+            return
+        url = str(ch_item.get("url", "") if isinstance(ch_item, dict) else ch_item).strip()
+        if not url:
+            return
+        try:
+            stats = self._get_smart_stats()
+            ch_map = stats.setdefault("channels", {})
+            cur = ch_map.get(url, {"s": 0, "f": 0})
+            if alive_count > 0:
+                cur["s"] = min(100, int(cur.get("s", 0)) + min(5, int(alive_count)))
+            else:
+                cur["f"] = min(100, int(cur.get("f", 0)) + 1)
+            ch_map[url] = cur
+            self.set_setting("smart_proxy_stats", stats)
+        except Exception:
+            pass
+
+    def _sort_channels_by_priority(self, channels):
+        if not channels or not bool(self.get_setting("smart_analysis_enabled", True)):
+            return list(channels)
+        stats = self._get_smart_stats()
+        ch_map = stats.get("channels", {})
+
+        def _ch_score(ch):
+            url = str(ch.get("url", "") if isinstance(ch, dict) else ch).strip()
+            entry = ch_map.get(url)
+            if not entry:
+                return 0.6
+            s = float(entry.get("s", 0))
+            f = float(entry.get("f", 0))
+            return (s + 1.0) / (s + f + 2.0)
+
+        return sorted(channels, key=_ch_score, reverse=True)
+
     def _get_smart_stats_summary(self):
         try:
             stats = self._get_smart_stats()
@@ -3797,6 +5555,12 @@ class Plugin(BasePlugin):
                     time.sleep(30)
                     now = int(time.time())
 
+                    if bool(plugin.get_setting("adaptive_timer", True)) and not plugin._is_network_available():
+                        continue
+                    if bool(plugin.get_setting("skip_when_screen_off", True)) and not plugin._is_screen_interactive():
+                        plugin._missed_bg_scan = True
+                        continue
+
                     # Periodic auto-add
                     if plugin.get_setting("auto_add_enabled", False) and plugin.get_setting("auto_add_periodic_enabled", False):
                         interval = int(plugin.get_setting("auto_add_interval_minutes", 360)) * 60
@@ -3833,6 +5597,20 @@ class Plugin(BasePlugin):
         if not hasattr(self, "_is_scanning"):
             self._is_scanning = False
 
+        if not bool(self.get_setting("setup_completed", False)):
+            step = int(self.get_setting("setup_step", 0))
+            btn_title = "Продолжить настройку" if step > 0 else "Начать настройку"
+            return [
+                Header(text="Первичная настройка Proxy Manager"),
+                Text(
+                    text=btn_title,
+                    subtext="Завершите настройку под вашу сеть, чтобы открыть все параметры",
+                    icon="msg_instant",
+                    accent=True,
+                    on_click=lambda *args: self._open_setup_wizard(act_arg=args[0] if args else None),
+                ),
+            ]
+
         plugin = self
 
         def make_master_toggle(key, extra_action=None):
@@ -3854,52 +5632,68 @@ class Plugin(BasePlugin):
 
         items = []
 
-        # 1. Параметры поиска
+        # 1. Поиск и каналы
+        channels_cfg = self._get_channels_config()
+        active_ch = sum(1 for c in channels_cfg if c.get("enabled", True))
+        cur_depth = self._get_depth_days()
+        depth_sub = L.g("depth_1") if cur_depth == 1 else (L.g("depth_3") if cur_depth == 3 else L.g("depth_7"))
+
         items.append(Header(text=L.g("header_search_params")))
         items.append(
             Text(
                 text=L.g("manage_channels_title"),
+                subtext=f"{active_ch}/{len(channels_cfg)} активны",
                 icon="msg_channel",
                 on_click=lambda *args: self._on_manage_channels_click(*args),
                 create_sub_fragment=lambda: self._create_channels_sub_fragment(),
             )
         )
-        cur_depth = self._get_depth_days()
-        depth_sub = L.g("depth_1") if cur_depth == 1 else (L.g("depth_3") if cur_depth == 3 else L.g("depth_7"))
         items.append(
             Text(
                 text=L.g("search_depth"),
-                subtext=f"По умолчанию для новых каналов ({depth_sub})",
+                subtext=depth_sub,
                 icon="msg_calendar2",
                 on_click=lambda *args: self._on_depth_click(*args),
             )
         )
-        # Белый список стран
         items.append(
             Text(
                 text=L.g("country_whitelist_title"),
                 subtext=self._get_whitelist_summary(),
+                icon="msg_language",
                 on_click=self._show_whitelist_picker,
             )
         )
-        # Фильтр только TLS
         items.append(
             Switch(
                 key="only_tls_enabled",
                 text=L.g("only_tls_title"),
                 default=False,
-                subtext=L.g("only_tls_sub"),
+                subtext="Только Fake-TLS (443, ee...)",
+                icon="msg_lock",
             )
         )
-
-        items.append(Divider())
-
-        # 2. Пуск
-        items.append(Header(text=L.g("header_start")))
+        items.append(
+            Switch(
+                key="realtime_enabled",
+                text="Сбор в реальном времени",
+                default=True,
+                subtext="Ловить прокси сразу из новых постов",
+                icon="msg_instant",
+            )
+        )
+        max_host = int(self.get_setting("max_per_host", 2))
+        items.append(
+            Text(
+                text="Лимит прокси с одного хоста",
+                subtext="Без лимита" if max_host == 0 else f"До {max_host} шт.",
+                icon="msg_list",
+                on_click=lambda *args: self._pick_int_setting("max_per_host", "Лимит прокси с одного хоста", [0, 1, 2, 3, 5], lambda v: "Без лимита" if v == 0 else f"До {v} шт.", *args),
+            )
+        )
         items.append(
             Text(
                 text=L.g("start_scan"),
-                subtext=L.g("start_scan_sub"),
                 icon="msg_search",
                 accent=True,
                 on_click=lambda *args: self._on_start_scan_clicked(*args),
@@ -3908,7 +5702,6 @@ class Plugin(BasePlugin):
         items.append(
             Text(
                 text=L.g("clean_dead_btn"),
-                subtext=L.g("clean_dead_btn_sub"),
                 icon="msg_clear",
                 on_click=lambda *args: self._on_clean_click(*args),
             )
@@ -3916,15 +5709,17 @@ class Plugin(BasePlugin):
 
         items.append(Divider())
 
-        # 3. Авто-добавление
+        # 2. Автоматизация и лимиты
         auto_add_active = bool(self.get_setting("auto_add_enabled", False))
-        items.append(Header(text=L.g("header_auto_add")))
+        auto_clean_active = bool(self.get_setting("auto_clean_enabled", False))
+        limit_active = bool(self.get_setting("proxy_limit_enabled", False))
+
+        items.append(Header(text="Автоматизация и лимиты"))
         items.append(
             Switch(
                 key="auto_add_enabled",
                 text=L.g("auto_add_master"),
                 default=False,
-                subtext=L.g("auto_add_master_sub"),
                 icon="msg_download",
                 on_change=make_master_toggle("auto_add_enabled"),
             )
@@ -3934,34 +5729,27 @@ class Plugin(BasePlugin):
                 Text(
                     text=L.g("triggers_title"),
                     subtext=self._get_auto_add_triggers_summary(),
+                    icon="msg_settings",
                     on_click=self._show_auto_add_triggers_picker,
                 )
             )
             if self.get_setting("auto_add_periodic_enabled", False):
                 add_mins = self.get_setting("auto_add_interval_minutes", 360)
-                add_interval_sub = self._format_interval(add_mins)
                 items.append(
                     Text(
                         text=L.g("auto_add_interval_title"),
-                        subtext=add_interval_sub,
+                        subtext=self._format_interval(add_mins),
+                        icon="msg_recent",
                         on_click=lambda *args: self._show_interval_picker("auto_add_interval_minutes", L.g("auto_add_interval_title"), *args),
                     )
                 )
 
-
-
-        items.append(Divider())
-
-        # 4. Авто-удаление
-        auto_clean_active = bool(self.get_setting("auto_clean_enabled", False))
-        items.append(Header(text=L.g("header_auto_clean")))
         items.append(
             Switch(
                 key="auto_clean_enabled",
                 text=L.g("auto_clean_master"),
                 default=False,
-                subtext=L.g("auto_clean_master_sub"),
-                icon="msg_clear",
+                icon="msg_delete",
                 on_change=make_master_toggle("auto_clean_enabled"),
             )
         )
@@ -3971,49 +5759,43 @@ class Plugin(BasePlugin):
                     key="safe_clean_enabled",
                     text=L.g("safe_clean_title"),
                     default=True,
-                    subtext=L.g("safe_clean_sub"),
+                    icon="msg_lock",
                 )
             )
             items.append(
                 Text(
                     text=L.g("triggers_title"),
                     subtext=self._get_auto_clean_triggers_summary(),
+                    icon="msg_settings",
                     on_click=self._show_auto_clean_triggers_picker,
                 )
             )
             if self.get_setting("auto_clean_periodic_enabled", False):
                 clean_mins = self.get_setting("auto_clean_interval_minutes", 360)
-                clean_interval_sub = self._format_interval(clean_mins)
                 items.append(
                     Text(
                         text=L.g("auto_clean_interval_title"),
-                        subtext=clean_interval_sub,
+                        subtext=self._format_interval(clean_mins),
+                        icon="msg_recent",
                         on_click=lambda *args: self._show_interval_picker("auto_clean_interval_minutes", L.g("auto_clean_interval_title"), *args),
                     )
                 )
 
-        items.append(Divider())
-
-        # 5. Лимит количества прокси
-        limit_active = bool(self.get_setting("proxy_limit_enabled", False))
         def on_limit_master_change(val):
             if val:
                 threading.Thread(target=self._enforce_proxy_limit, daemon=True).start()
 
-        items.append(Header(text=L.g("header_proxy_limit")))
         items.append(
             Switch(
                 key="proxy_limit_enabled",
                 text=L.g("proxy_limit_title"),
                 default=False,
-                subtext=L.g("proxy_limit_sub"),
                 icon="msg_list",
                 on_change=make_master_toggle("proxy_limit_enabled", on_limit_master_change),
             )
         )
         if limit_active:
             max_cnt = int(self.get_setting("proxy_max_count", 50))
-
             alt_seekbar_view = None
             try:
                 from com.exteragram.messenger.preferences.components import AltSeekbar
@@ -4048,13 +5830,79 @@ class Plugin(BasePlugin):
                     Text(
                         text=L.g("proxy_max_count_title"),
                         subtext=f"{max_cnt} прокси",
+                        icon="msg_list",
                         on_click=lambda *args: self._show_max_count_picker(*args),
                     )
                 )
 
+        items.append(
+            Text(
+                text=L.g("notification_mode_title"),
+                subtext=self._get_notification_mode_label(),
+                icon="msg_notifications",
+                on_click=self._show_notification_mode_picker,
+            )
+        )
+        items.append(
+            Switch(
+                key="adaptive_timer",
+                text="Адаптивный таймер",
+                default=True,
+                subtext="Пропускать фон при отсутствии сети",
+                icon="msg_instant",
+            )
+        )
+        items.append(
+            Switch(
+                key="skip_when_screen_off",
+                text="Пауза при выключенном экране",
+                default=True,
+                subtext="Догоняет при возвращении в клиент",
+                icon="msg_recent",
+            )
+        )
+        str_lim = int(self.get_setting("strikes_limit", 3))
+        dead_ttl = int(self.get_setting("dead_ttl_hours", 24))
+        dead_cnt = len(self._get_dead_cache())
+        items.append(
+            Text(
+                text="Страйки до удаления прокси",
+                subtext=f"{str_lim} сбоя подряд",
+                icon="msg_block",
+                on_click=lambda *args: self._pick_int_setting("strikes_limit", "Страйки до удаления", [1, 2, 3, 5], lambda v: f"{v} шт.", *args),
+            )
+        )
+        items.append(
+            Text(
+                text=f"Кэш мёртвых прокси ({dead_cnt})",
+                subtext=f"Хранить {dead_ttl} ч • нажмите для очистки",
+                icon="msg_clear",
+                on_click=lambda *args: self._clear_dead_cache(),
+            )
+        )
+        doomsday_cnt = len(self._get_doomsday_cache())
+        items.append(
+            Switch(
+                key="doomsday_mode_enabled",
+                text="Режим судного дня (кэш 7 дней)",
+                default=True,
+                subtext=f"Сохранено в вечном кэше: {doomsday_cnt} прокси • удаляются только через 7 дней без ответа",
+                icon="msg_saved",
+            )
+        )
+        items.append(
+            Switch(
+                key="auto_sort_by_ping",
+                text="Автосортировка по пингу",
+                default=True,
+                subtext="Поднимать быстрые прокси наверх",
+                icon="msg_list",
+            )
+        )
+
         items.append(Divider())
 
-        # 5. Авто-переключение
+        # 3. Авто-переключение
         auto_switch_active = bool(self.get_setting("auto_switch_enabled", True))
 
         def on_auto_switch_master_change(val):
@@ -4071,7 +5919,6 @@ class Plugin(BasePlugin):
                 key="auto_switch_enabled",
                 text=L.g("auto_switch_master"),
                 default=True,
-                subtext=L.g("auto_switch_master_sub"),
                 icon="msg_autodownload",
                 on_change=make_master_toggle("auto_switch_enabled", on_auto_switch_master_change),
             )
@@ -4082,7 +5929,7 @@ class Plugin(BasePlugin):
                     key="auto_connect_on_enable",
                     text=L.g("auto_connect_enable"),
                     default=True,
-                    subtext=L.g("auto_connect_enable_sub"),
+                    icon="msg_link2",
                     on_change=on_auto_conn_sub_change,
                 )
             )
@@ -4092,7 +5939,7 @@ class Plugin(BasePlugin):
                     key="auto_enable_no_conn",
                     text=L.g("auto_enable_no_conn_title"),
                     default=True,
-                    subtext=L.g("auto_enable_no_conn_sub"),
+                    icon="msg_instant",
                     on_change=make_master_toggle("auto_enable_no_conn"),
                 )
             )
@@ -4101,6 +5948,7 @@ class Plugin(BasePlugin):
                     Text(
                         text=L.g("auto_enable_no_conn_delay_title"),
                         subtext=self._get_no_conn_delay_label(),
+                        icon="msg_recent",
                         on_click=lambda *args: self._show_no_conn_delay_picker(*args),
                     )
                 )
@@ -4110,7 +5958,7 @@ class Plugin(BasePlugin):
                     key="auto_switch_media",
                     text=L.g("auto_switch_media_title"),
                     default=True,
-                    subtext=L.g("auto_switch_media_sub"),
+                    icon="msg_photo",
                     on_change=make_master_toggle("auto_switch_media"),
                 )
             )
@@ -4119,29 +5967,29 @@ class Plugin(BasePlugin):
                     Text(
                         text=L.g("media_stall_timeout_title"),
                         subtext=self._get_media_stall_timeout_label(),
+                        icon="msg_recent",
                         on_click=lambda *args: self._show_media_stall_timeout_picker(*args),
                     )
                 )
 
-            # Стратегия переключения
             cur_strat = int(self.get_setting("auto_switch_strategy", 0))
             strat_label = L.g("strategy_lowest_ping") if cur_strat == 0 else (L.g("strategy_random") if cur_strat == 1 else L.g("strategy_sequential"))
             items.append(
                 Text(
                     text=L.g("auto_switch_strategy_title"),
                     subtext=strat_label,
+                    icon="msg_list",
                     on_click=lambda *args: self._show_strategy_picker(*args),
                 )
             )
 
-            # Кулдаун сбойных прокси
             cooldown_active = bool(self.get_setting("proxy_cooldown_enabled", True))
             items.append(
                 Switch(
                     key="proxy_cooldown_enabled",
                     text=L.g("proxy_cooldown_title"),
                     default=True,
-                    subtext=L.g("proxy_cooldown_sub"),
+                    icon="msg_block",
                     on_change=make_master_toggle("proxy_cooldown_enabled"),
                 )
             )
@@ -4156,41 +6004,27 @@ class Plugin(BasePlugin):
                     Text(
                         text=L.g("proxy_cooldown_duration_title"),
                         subtext=cd_label,
+                        icon="msg_recent",
                         on_click=lambda *args: self._show_cooldown_picker(*args),
                     )
                 )
 
-            # Умный анализ прокси
             items.append(
                 Switch(
                     key="smart_analysis_enabled",
                     text=L.g("smart_analysis_title"),
                     default=True,
-                    subtext=L.g("smart_analysis_sub"),
+                    icon="msg_info",
                 )
             )
 
         items.append(Divider())
 
-        # 7. Уведомления
-        items.append(Header(text=L.g("header_notifications")))
-        items.append(
-            Text(
-                text=L.g("notification_mode_title"),
-                subtext=self._get_notification_mode_label(),
-                icon="msg_notifications",
-                on_click=self._show_notification_mode_picker,
-            )
-        )
-
-        items.append(Divider())
-
-        # 7. Прокси
+        # 4. Прокси и результаты
         items.append(Header(text=L.g("header_proxies")))
         items.append(
             Text(
                 text=L.g("import_title"),
-                subtext=L.g("import_sub"),
                 icon="msg_download",
                 on_click=lambda *args: self._on_import_click(*args),
             )
@@ -4198,7 +6032,6 @@ class Plugin(BasePlugin):
         items.append(
             Text(
                 text=L.g("export_title"),
-                subtext=L.g("export_sub"),
                 icon="msg_share",
                 on_click=lambda *args: self._on_export_click(*args),
             )
@@ -4206,7 +6039,6 @@ class Plugin(BasePlugin):
         items.append(
             Text(
                 text=L.g("open_tg_proxy"),
-                subtext=L.g("open_tg_proxy_sub"),
                 icon="msg_settings",
                 on_click=lambda *args: self._open_telegram_proxy_settings(*args),
             )
@@ -4214,9 +6046,93 @@ class Plugin(BasePlugin):
         items.append(
             Text(
                 text=L.g("results_title", len(self._last_results)),
-                subtext=L.g("results_sub"),
                 icon="msg_link2",
                 on_click=lambda *args: self._open_cached_results_sheet(*args),
+            )
+        )
+        items.append(
+            Text(
+                text="Удалить дубликаты прокси",
+                icon="msg_delete",
+                on_click=lambda *args: self._deduplicate_tg_proxies(show_toast=True),
+            )
+        )
+        items.append(
+            Switch(
+                key="show_proxy_badges",
+                text="Флаги и бейджи в списке TG",
+                default=True,
+                subtext="Минималистично: флаг страны и [TLS]/[SOCKS5]",
+                icon="msg_language",
+            )
+        )
+
+        items.append(Divider())
+
+        # 5. Профили сетей и калибровка
+        items.append(Header(text="Профили сетей и калибровка"))
+        list_mode = str(self.get_setting("wizard_list_mode", "both"))
+        list_labels = {"black": "Только Чёрные списки", "both": "И Чёрные, и Белые", "white": "Только Белые списки", "unknown": "Не знаю (как И ЧС, и БС)"}
+        items.append(
+            Text(
+                text="Режим списков (БС / ЧС)",
+                subtext=list_labels.get(list_mode, "И Чёрные, и Белые"),
+                icon="msg_lock",
+                on_click=lambda *args: self._pick_str_setting("wizard_list_mode", "Работают ли Белые Списки?", [("black", "Нет, только Чёрные"), ("both", "И Чёрные, и Белые"), ("white", "Да, только Белые"), ("unknown", "Сам не знаю")], on_done=self._apply_wizard_profile_settings, *args),
+            )
+        )
+        uses_vpn = bool(self.get_setting("wizard_uses_vpn", False))
+        items.append(
+            Switch(
+                key="wizard_uses_vpn",
+                text="Использую VPN",
+                default=False,
+                subtext="Учитывается при переключении и страйках",
+                icon="msg_shield",
+                on_change=lambda v: (self.set_setting("wizard_uses_vpn", bool(v)), self._apply_wizard_profile_settings()),
+            )
+        )
+        conn_type = str(self.get_setting("wizard_conn_type", "mixed"))
+        conn_labels = {"wifi": "Wi-Fi", "mobile": "Мобильная сеть", "mixed": "Переключаюсь (Wi-Fi / Моб.)"}
+        items.append(
+            Text(
+                text="Тип подключения",
+                subtext=conn_labels.get(conn_type, "Переключаюсь"),
+                icon="msg_channel",
+                on_click=lambda *args: self._pick_str_setting("wizard_conn_type", "Тип подключения", [("wifi", "Wi-Fi"), ("mobile", "Мобильная сеть"), ("mixed", "Переключаюсь, всегда разная")], on_done=self._apply_wizard_profile_settings, *args),
+            )
+        )
+        items.append(
+            Text(
+                text="Добавить профиль сети",
+                subtext="Калибровка Wi-Fi / Моб., ЧС/БС, VPN",
+                icon="msg_add",
+                accent=True,
+                on_click=lambda *args: self._open_add_network_profile_dialog(args[0] if args else None),
+            )
+        )
+        profiles = self._get_network_profiles()
+        for idx_p, prof in enumerate(profiles):
+            p_net = "Wi-Fi" if prof.get("net") == "wifi" else "Мобильная"
+            p_vpn = "с VPN" if prof.get("vpn") else "без VPN"
+            p_list_map = {"black": "ЧС", "white": "БС", "both": "ЧС/БС", "unknown": "ЧС/БС"}
+            p_list = p_list_map.get(prof.get("list_mode", "both"), "ЧС/БС")
+            p_name = prof.get("label") or f"Профиль #{idx_p + 1}"
+            p_ok = prof.get("alive_count", 0)
+            p_tot = prof.get("tested_count", 0)
+            items.append(
+                Text(
+                    text=f"{p_name}: {p_net} • {p_vpn}",
+                    subtext=f"Списки: {p_list} • тест: {p_ok}/{p_tot} ок",
+                    icon="msg_info",
+                    on_click=lambda *args, pid=idx_p: self._on_network_profile_click(pid, args[0] if args else None),
+                )
+            )
+        items.append(
+            Text(
+                text="Пройти мастер настройки заново",
+                icon="msg_settings",
+                on_click=lambda *args: (self.set_setting("setup_completed", False), self.set_setting("setup_step", 0), self._open_setup_wizard(start_step=0, act_arg=args[0] if args else None)),
             )
         )
 
@@ -4528,8 +6444,16 @@ class Plugin(BasePlugin):
             self.log(f"open_tg_proxy error: {e}")
 
     def _on_start_scan_clicked(self, *args):
+        view = args[0] if args else None
+        act, frag = _get_context_and_fragment(view)
+        if not act:
+            act = _get_act()
+
         if self._is_scanning:
-            BulletinHelper.show_info(L.g("scan_in_progress"))
+            if act is not None:
+                self._show_loading_dialog(act)
+            else:
+                BulletinHelper.show_info(L.g("scan_in_progress"))
             return
 
         channels = self._get_channels_config()
@@ -4537,18 +6461,19 @@ class Plugin(BasePlugin):
             BulletinHelper.show_error(L.g("no_channels"))
             return
 
+        self._scan_token = getattr(self, "_scan_token", 0) + 1
+        cur_token = self._scan_token
         self._is_scanning = True
         self._cancel_scan = False
         self._progress = 5
+        self._last_progress_message = L.g("scan_progress_title")
 
-        view = args[0] if args else None
-        act, frag = _get_context_and_fragment(view)
         if act is not None:
             self._show_loading_dialog(act)
 
         threading.Thread(
             target=self._run_scan_worker,
-            args=(channels, self._get_depth_days()),
+            args=(channels, self._get_depth_days(), cur_token),
             daemon=True,
         ).start()
 
@@ -4593,6 +6518,17 @@ class Plugin(BasePlugin):
 
             if progress_cb:
                 progress_cb(ch_idx + 1, len(channels), display_name, checked_msgs_total, len(all_candidates))
+
+            if ch_entry.get("type") == "url" or str(ch_name).lower().startswith(("http://", "https://")):
+                try:
+                    url_cands = _fetch_url_proxy_candidates(ch_name, display_name)
+                    for p in url_cands:
+                        key = (p["type"], p["server"].lower(), p["port"], p["secret"])
+                        if key not in all_candidates:
+                            all_candidates[key] = p
+                except Exception as ex:
+                    self.log(f"URL source scan error {ch_name}: {ex}")
+                continue
 
             try:
                 peer = None
@@ -4771,7 +6707,7 @@ class Plugin(BasePlugin):
             except Exception as e:
                 self.log(f"Scan error for channel {ch_name}: {e}")
 
-        candidates_list = list(all_candidates.values())
+        candidates_list = self._filter_candidates_dead_and_host(list(all_candidates.values()))
         self._last_candidates_count = len(candidates_list)
         if not candidates_list or self._cancel_scan:
             return []
@@ -4792,9 +6728,21 @@ class Plugin(BasePlugin):
                 return []
 
         if progress_cb:
-            progress_cb(-1, len(channels), "", checked_msgs_total, len(candidates_list))
+            progress_cb(-1, len(channels), "", 0, len(candidates_list))
 
-        alive_proxies = _batch_check_candidates(candidates_list, timeout_ms=3500)
+        alive_proxies = []
+        total_cands = len(candidates_list)
+        chunk_size = 20
+        for start_i in range(0, total_cands, chunk_size):
+            if self._cancel_scan:
+                break
+            chunk = candidates_list[start_i:start_i + chunk_size]
+            res_chunk = _batch_check_candidates(chunk, timeout_ms=3500)
+            if res_chunk:
+                alive_proxies.extend(res_chunk)
+            if progress_cb:
+                done_cnt = min(start_i + len(chunk), total_cands)
+                progress_cb(-1, len(channels), "", done_cnt, total_cands)
         alive_proxies.sort(key=lambda x: x.get("ping", 999999))
         _enrich_proxies_with_country(alive_proxies)
         whitelist = self._get_whitelist()
@@ -4808,26 +6756,40 @@ class Plugin(BasePlugin):
                     alive_proxies = unknowns
         return alive_proxies
 
-    def _run_scan_worker(self, channels, depth_days):
+    def _run_scan_worker(self, channels, depth_days, scan_token=None):
         try:
             total_ch = len(channels)
             def update_progress(cur, total, ch_name, msgs_cnt, found_cnt):
+                if scan_token is not None and scan_token != getattr(self, "_scan_token", None):
+                    return
                 if cur == -1:
-                    pct = 85
-                    text = L.g("scan_progress_ping", found_cnt)
+                    pct = 80 + int((msgs_cnt / max(1, found_cnt)) * 18)
+                    text = L.g("scan_progress_ping", msgs_cnt, found_cnt)
                 else:
                     pct = 5 + int(((cur - 1) / max(1, total)) * 75)
                     text = L.g("scan_progress_msg", cur, total, ch_name, msgs_cnt, found_cnt)
                 self._set_progress(pct, text)
 
             first_name = channels[0].get("display", channels[0].get("chat", ""))
-            self._set_progress(5, L.g("scan_progress_msg", 1, total_ch, first_name, 0, 0))
+            if scan_token is None or scan_token == getattr(self, "_scan_token", None):
+                self._set_progress(5, L.g("scan_progress_msg", 1, total_ch, first_name, 0, 0))
 
             # Start dead proxy cleanup immediately in parallel with scanning
             if self.get_setting("auto_clean_enabled", False) and self.get_setting("auto_clean_after_scan", False):
                 self._trigger_background_auto_clean()
 
             alive_proxies = self._perform_scan(channels, depth_days, progress_cb=update_progress)
+
+            if not alive_proxies and bool(self.get_setting("doomsday_mode_enabled", True)):
+                doomsday_cands = self._get_doomsday_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
+                if doomsday_cands:
+                    doomsday_cands = self._prioritize_candidates_smart(doomsday_cands)
+                    alive_proxies = _batch_check_candidates(doomsday_cands[:120], timeout_ms=2500) or []
+
+            if scan_token is not None and scan_token != getattr(self, "_scan_token", None):
+                return
+            if self._cancel_scan:
+                return
 
             self._set_progress(100, L.g("scan_dialog_title"))
             time.sleep(0.3)
@@ -4853,6 +6815,8 @@ class Plugin(BasePlugin):
                     dex.call("pyAddAllProxies", json.dumps(links))
                     self._record_added_proxies(alive_proxies)
                     self._enforce_proxy_limit()
+                    if bool(self.get_setting("auto_sort_by_ping", True)):
+                        self._sort_tg_proxies_by_ping(silent=True)
 
             run_on_ui_thread(
                 lambda: self._show_results_bottom_sheet(
@@ -4862,9 +6826,11 @@ class Plugin(BasePlugin):
 
         except Exception as e:
             self.log(f"General scan worker error: {e}")
-            self._dismiss_loading_dialog()
+            if scan_token is None or scan_token == getattr(self, "_scan_token", None):
+                self._dismiss_loading_dialog()
         finally:
-            self._is_scanning = False
+            if scan_token is None or scan_token == getattr(self, "_scan_token", None):
+                self._is_scanning = False
 
     def _handle_proxy_toggled_on(self, settings):
         needs_working = False
@@ -4935,6 +6901,11 @@ class Plugin(BasePlugin):
         display_name = ch_item.get("display", ch_name) if isinstance(ch_item, dict) else ch_name
         if not ch_name:
             return []
+        if (isinstance(ch_item, dict) and ch_item.get("type") == "url") or str(ch_name).lower().startswith(("http://", "https://")):
+            cands = _fetch_url_proxy_candidates(ch_name, display_name)
+            if only_tls:
+                cands = [c for c in cands if "socks" not in str(c.get("type", "")).lower() and c.get("port") == 443 and (str(c.get("secret", "")).lower().startswith("ee") or len(str(c.get("secret", ""))) > 32)]
+            return cands[:limit]
 
         peer = None
         chat = None
@@ -5040,65 +7011,119 @@ class Plugin(BasePlugin):
                 if not channels:
                     run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("no_channels")))
                     return
+                channels = self._sort_channels_by_priority(channels)
 
                 only_tls = bool(self.get_setting("only_tls_enabled", False))
                 whitelist = self._get_whitelist()
                 smart_enabled = bool(self.get_setting("smart_analysis_enabled", True))
                 alive = []
 
-                # Pass 1: fast streaming check (25 latest messages per channel, stop on first working batch)
-                for ch_item in channels:
-                    cands = self._quick_fetch_channel_candidates(ch_item, limit=25, max_batches=1, only_tls=only_tls)
-                    if not cands:
-                        continue
-                    batch_alive = _batch_check_candidates(cands, timeout_ms=1800)
-                    if batch_alive:
-                        if whitelist:
-                            _enrich_proxies_with_country(batch_alive)
-                            wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
-                            if wl_matched:
-                                alive = wl_matched
-                                break
-                        else:
-                            alive = batch_alive
-                            break
+                winner = None
+
+                # Pass 0: instant check of cached last scan results + Doomsday 7d cache first (works even when TG has no connection)
+                cached_list = list(getattr(self, "_last_results", None) or [])[:60]
+                if bool(self.get_setting("doomsday_mode_enabled", True)):
+                    seen_keys = set(f"{str(x.get('server', '')).lower()}:{int(x.get('port') or 0)}" for x in cached_list if isinstance(x, dict))
+                    for dc in self._get_doomsday_candidates(only_tls=only_tls)[:60]:
+                        dk = f"{str(dc.get('server', '')).lower()}:{int(dc.get('port') or 0)}"
+                        if dk not in seen_keys:
+                            seen_keys.add(dk)
+                            cached_list.append(dc)
+                if cached_list:
+                    cached_cands = self._filter_candidates_dead_and_host(cached_list)
+                    if only_tls:
+                        cached_cands = [c for c in cached_cands if "socks" not in str(c.get("type", "")).lower() and c.get("port") == 443 and (str(c.get("secret", "")).lower().startswith("ee") or len(str(c.get("secret", ""))) > 32)]
+                    cached_cands = self._prioritize_candidates_smart(cached_cands)
+                    if cached_cands:
+                        if not whitelist and dex.loaded:
+                            w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cached_cands), 2000, True)
+                            if w_str:
+                                try:
+                                    winner = json.loads(str(w_str))
+                                except Exception:
+                                    winner = None
+                        if not winner:
+                            c_alive = _batch_check_candidates(cached_cands, timeout_ms=2000)
+                            if c_alive:
+                                c_alive = [p for p in c_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
+                                if c_alive and whitelist:
+                                    _enrich_proxies_with_country(c_alive)
+                                    wl_matched = [p for p in c_alive if p.get("country_code", "").upper() in whitelist]
+                                    if wl_matched:
+                                        winner = wl_matched[0]
+                                elif c_alive:
+                                    winner = c_alive[0]
+
+                # Pass 1: fast streaming check (25 latest messages per channel, return VERY FIRST alive non-added proxy)
+                if not winner:
+                    for ch_item in channels:
+                        cands = self._quick_fetch_channel_candidates(ch_item, limit=25, max_batches=1, only_tls=only_tls)
+                        if not cands:
+                            continue
+                        cands = self._prioritize_candidates_smart(cands)
+                        if not whitelist and dex.loaded:
+                            w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cands), 2000, True)
+                            if w_str:
+                                try:
+                                    winner = json.loads(str(w_str))
+                                    if winner:
+                                        self._record_channel_stat(ch_item, 1)
+                                        break
+                                except Exception:
+                                    pass
+                        if not winner:
+                            batch_alive = _batch_check_candidates(cands, timeout_ms=2500)
+                            if batch_alive:
+                                batch_alive = [p for p in batch_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
+                                if batch_alive and whitelist:
+                                    _enrich_proxies_with_country(batch_alive)
+                                    wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
+                                    if wl_matched:
+                                        winner = wl_matched[0]
+                                        self._record_channel_stat(ch_item, 1)
+                                        break
+                                elif batch_alive:
+                                    winner = batch_alive[0]
+                                    self._record_channel_stat(ch_item, 1)
+                                    break
+                        if not winner:
+                            self._record_channel_stat(ch_item, 0)
 
                 # Pass 2: deeper fallback (up to 3 batches x 50 msgs per channel, no date cutoff)
-                if not alive:
+                if not winner:
                     for ch_item in channels:
                         cands = self._quick_fetch_channel_candidates(ch_item, limit=50, max_batches=3, only_tls=only_tls)
                         if not cands:
                             continue
-                        batch_alive = _batch_check_candidates(cands, timeout_ms=2500)
-                        if batch_alive:
-                            if whitelist:
-                                _enrich_proxies_with_country(batch_alive)
-                                wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
-                                alive = wl_matched if wl_matched else batch_alive
-                            else:
-                                alive = batch_alive
-                            break
+                        if not whitelist and dex.loaded:
+                            w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cands), 2500, True)
+                            if w_str:
+                                try:
+                                    winner = json.loads(str(w_str))
+                                    if winner:
+                                        break
+                                except Exception:
+                                    pass
+                        if not winner:
+                            batch_alive = _batch_check_candidates(cands, timeout_ms=3000)
+                            if batch_alive:
+                                batch_alive = [p for p in batch_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
+                                if batch_alive and whitelist:
+                                    _enrich_proxies_with_country(batch_alive)
+                                    wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
+                                    winner = wl_matched[0] if wl_matched else batch_alive[0]
+                                elif batch_alive:
+                                    winner = batch_alive[0]
+                                if winner:
+                                    break
 
-                # Pass 3: fallback to cached results if channels were unreachable
-                if not alive and getattr(self, "_last_results", None):
-                    cached_alive = _batch_check_candidates(self._last_results[:40], timeout_ms=2000)
-                    if cached_alive:
-                        alive = cached_alive
-
-                if not alive:
+                if not winner:
                     run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("quick_search_none_found")))
                     return
 
-                self._last_results = alive
-                self._save_results(alive)
-
-                if smart_enabled:
-                    alive.sort(key=lambda x: float(x.get("ping", 999999)) / max(0.1, self._calculate_smart_score(x)))
-                else:
-                    alive.sort(key=lambda x: x.get("ping", 999999))
-
-                best = alive[0]
+                best = winner
                 self._record_proxy_stat(best, success=True)
+                self._update_doomsday_cache([best])
                 self._enforce_proxy_limit(to_add_count=1)
 
                 link = best.get("link") or best.get("url", "")
@@ -5466,37 +7491,150 @@ class Plugin(BasePlugin):
     def _start_remove_dead_proxies(self):
         BulletinHelper.show_info(L.g("clean_checking"))
 
+        plugin = self
+
         def worker():
             try:
-                deleted = 0
-                kept = 0
-                aborted = False
-                reason = ""
-                if dex.loaded:
-                    safe = bool(self.get_setting("safe_clean_enabled", True))
-                    prot_keys = self._get_recently_added_keys() if safe else []
-                    res_str = dex.call("pyRemoveDeadProxies", 3500, safe, json.dumps(prot_keys))
-                    if res_str:
-                        data = json.loads(str(res_str))
-                        deleted = data.get("deleted", 0)
-                        kept = data.get("kept", 0)
-                        aborted = data.get("aborted", False)
-                        reason = data.get("reason", "")
+                import socket as _sock
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                from com.exteragram.messenger.proxy import ProxyController
+                from org.telegram.messenger import NotificationCenter
 
-                if aborted:
-                    err_msg = L.g("auto_clean_aborted_mass") if (reason in ("all_failed", "mass_failure")) else L.g("clean_aborted")
-                    run_on_ui_thread(
-                        lambda: BulletinHelper.show_error(err_msg)
-                    )
-                else:
-                    run_on_ui_thread(
-                        lambda: BulletinHelper.show_success(
-                            L.g("clean_removed_dead_result", deleted, kept)
-                        )
-                    )
+                pc = ProxyController.getInstance()
+                plist = pc.getProxyList()
+                if plist is None or plist.size() == 0:
+                    run_on_ui_thread(lambda: BulletinHelper.show_success(L.g("clean_removed_dead_result", 0, 0)))
+                    return
+
+                cur = pc.getCurrentProxy()
+                snapshot = list(_iter_java_list(plist))
+                account = int(UserConfig.selectedAccount)
+                cm = ConnectionsManager.getInstance(account)
+                ReqDelegate = jclass("org.telegram.tgnet.RequestTimeDelegate")
+
+                def _check_pi(pi):
+                    if pi is None:
+                        return False
+                    if pi == cur:
+                        return True
+                    try:
+                        chk = bool(getattr(pi, "checking", False))
+                        av = bool(getattr(pi, "available", True))
+                        av_time = int(getattr(pi, "availableCheckTime", 0) or 0)
+                        if (not chk) and av_time > 0 and (not av):
+                            return False
+                    except Exception:
+                        pass
+
+                    s = getattr(pi, "settings", None)
+                    if s is None or not s.isValid():
+                        return False
+                    srv = str(s.getAddress() or "").strip()
+                    prt = int(s.getPort() or 443)
+                    if prt <= 0:
+                        prt = 443
+                    if not srv:
+                        return False
+
+                    stype = str(s.getType() or "").upper()
+                    # Step 1: socket TCP / SOCKS5 handshake
+                    try:
+                        sock = _sock.create_connection((srv, prt), timeout=2.5)
+                        try:
+                            sock.settimeout(2.5)
+                            if "SOCKS" in stype:
+                                sock.sendall(b"\x05\x01\x00")
+                                resp = sock.recv(2)
+                                if len(resp) < 2 or resp[0] != 5:
+                                    return False
+                        finally:
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                    except Exception:
+                        return False
+
+                    # Step 2: native Telegram checkProxy verification
+                    try:
+                        ev = threading.Event()
+                        res_t = [-1]
+
+                        class _TimeCb(dynamic_proxy(ReqDelegate)):
+                            def run(self, t):
+                                try:
+                                    res_t[0] = int(t)
+                                except Exception:
+                                    res_t[0] = -1
+                                ev.set()
+
+                        cm.checkProxy(s, _TimeCb())
+                        if ev.wait(timeout=6.0):
+                            return res_t[0] >= 0
+                        return False
+                    except Exception:
+                        return True
+
+                results_map = {}
+                workers = min(12, max(1, len(snapshot)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    fut_map = {pool.submit(_check_pi, pi): idx for idx, pi in enumerate(snapshot)}
+                    for fut in as_completed(fut_map):
+                        idx = fut_map[fut]
+                        try:
+                            results_map[idx] = bool(fut.result())
+                        except Exception:
+                            results_map[idx] = False
+
+                to_delete = []
+                kept = 0
+                for idx, pi in enumerate(snapshot):
+                    is_alive = results_map.get(idx, False)
+                    s = getattr(pi, "settings", None) if pi is not None else None
+                    key = f"{str(s.getAddress() or '').lower()}:{int(s.getPort())}" if s is not None else ""
+                    if is_alive:
+                        kept += 1
+                        if key:
+                            plugin._record_proxy_strike(key, True)
+                    else:
+                        to_delete.append((pi, key))
+
+                deleted_cnt = [0]
+                if to_delete:
+                    done_ev = threading.Event()
+
+                    def _do_del():
+                        try:
+                            for pi, key in to_delete:
+                                try:
+                                    pc.deleteProxy(pi)
+                                    deleted_cnt[0] += 1
+                                    if key:
+                                        plugin._record_proxy_strike(key, False)
+                                except Exception:
+                                    pass
+                            pc.saveProxyList()
+                            try:
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+                            except Exception:
+                                pass
+                        finally:
+                            done_ev.set()
+
+                    run_on_ui_thread(_do_del)
+                    done_ev.wait(timeout=10.0)
+
+                if deleted_cnt[0] > 0 and bool(plugin.get_setting("auto_sort_by_ping", True)):
+                    plugin._sort_tg_proxies_by_ping(silent=True)
+
+                d_val = deleted_cnt[0]
+                run_on_ui_thread(
+                    lambda: BulletinHelper.show_success(L.g("clean_removed_dead_result", d_val, kept))
+                )
             except Exception as e:
-                self.log(f"Remove dead error: {e}")
-                run_on_ui_thread(lambda: BulletinHelper.show_error(str(e)))
+                err_s = str(e)
+                self.log(f"Remove dead error: {err_s}")
+                run_on_ui_thread(lambda msg=err_s: BulletinHelper.show_error(msg))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -6260,7 +8398,16 @@ class Plugin(BasePlugin):
             )
 
             sub_tv = TextView(act)
-            sub_tv.setText(L.g("sorted_by_ping"))
+            dt_str = ""
+            try:
+                import datetime
+                ts = int(self.get_setting("last_scan_time", 0) or 0)
+                if ts > 0:
+                    dt_str = datetime.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+            except Exception:
+                pass
+            sub_text = f"{L.g('sorted_by_ping')} • {dt_str}" if dt_str else L.g("sorted_by_ping")
+            sub_tv.setText(sub_text)
             sub_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
             sub_tv.setTextColor(Theme.getColor(Theme.key_dialogTextGray))
             sub_tv.setPadding(0, 0, 0, AndroidUtilities.dp(10))
@@ -6332,7 +8479,19 @@ class Plugin(BasePlugin):
                         pass
                 return iv
 
+            sheet_ref = [None]
+
+            def _dismiss_sheet():
+                try:
+                    if sheet_ref[0] is not None:
+                        sheet_ref[0].dismiss()
+                except Exception:
+                    pass
+
             def _open_link(link_url):
+                if not link_url:
+                    return
+                _dismiss_sheet()
                 try:
                     Browser.openUrl(act, link_url)
                 except Exception:
@@ -6648,19 +8807,45 @@ class Plugin(BasePlugin):
 
                 def make_add_toggle_action(target_url, state_dict):
                     def do_toggle(btn_view):
+                        norm_url = str(target_url or "").strip()
+                        if norm_url.startswith("https://t.me/proxy?"):
+                            norm_url = "tg://proxy?" + norm_url.split("?", 1)[1]
+                        elif norm_url.startswith("https://t.me/socks?"):
+                            norm_url = "tg://socks?" + norm_url.split("?", 1)[1]
                         if not state_dict["added"]:
-                            ok = _call_dex("pyAddProxy", target_url)
+                            ok = bool(_call_dex("pyAddProxy", norm_url))
+                            if not ok:
+                                try:
+                                    from android.net import Uri
+                                    from org.telegram.utils.proxy import ProxySettings
+                                    from com.exteragram.messenger.proxy import ProxyController
+                                    settings = ProxySettings.fromUri(Uri.parse(norm_url))
+                                    if settings is not None and settings.isValid():
+                                        pi_class = jclass("org.telegram.messenger.SharedConfig$ProxyInfo")
+                                        proxy_info = pi_class(settings)
+                                        pc = ProxyController.getInstance()
+                                        pc.addProxy(proxy_info)
+                                        pc.saveProxyList()
+                                        try:
+                                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+                                        except Exception:
+                                            pass
+                                        ok = True
+                                except Exception as ex:
+                                    self.log(f"py_add_proxy fallback err: {ex}")
                             if ok:
                                 state_dict["added"] = True
                                 update_card_btn(btn_view, True)
                                 BulletinHelper.show_info(L.g("proxy_added_toast"))
+                            else:
+                                BulletinHelper.show_error("Не удалось добавить прокси")
                         else:
-                            ok = _call_dex("pyRemoveProxyByLink", target_url)
+                            ok = bool(_call_dex("pyRemoveProxyByLink", norm_url))
                             if not ok:
                                 srv = p.get("server", "")
                                 prt = p.get("port", "")
                                 if srv:
-                                    ok = _call_dex("pyRemoveProxyByLink", f"{srv}:{prt}" if prt else srv)
+                                    ok = bool(_call_dex("pyRemoveProxyByLink", f"{srv}:{prt}" if prt else srv))
                             if ok:
                                 state_dict["added"] = False
                                 update_card_btn(btn_view, False)
@@ -6671,7 +8856,16 @@ class Plugin(BasePlugin):
 
                 def make_connect_action(target_url):
                     def do_conn(btn_view):
-                        _call_dex("pyOpenProxyInTelegram", act, target_url)
+                        norm_url = str(target_url or "").strip()
+                        if norm_url.startswith("https://t.me/proxy?"):
+                            norm_url = "tg://proxy?" + norm_url.split("?", 1)[1]
+                        elif norm_url.startswith("https://t.me/socks?"):
+                            norm_url = "tg://socks?" + norm_url.split("?", 1)[1]
+                        _dismiss_sheet()
+                        try:
+                            Browser.openUrl(act, norm_url)
+                        except Exception:
+                            _call_dex("pyOpenProxyInTelegram", act, norm_url)
                     return do_conn
 
                 def make_copy_action(target_url):
@@ -6724,26 +8918,21 @@ class Plugin(BasePlugin):
                 p_copy.setMargins(AndroidUtilities.dp(8), 0, 0, 0)
                 btns_row.addView(btn_copy, p_copy)
 
-                # More options menu button (extera style ⋮)
-                btn_more = TextView(act)
-                btn_more.setText("⋮")
-                btn_more.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18)
-                btn_more.setTypeface(AndroidUtilities.bold())
-                btn_more.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                btn_more.setGravity(Gravity.CENTER)
-                more_bg = GradientDrawable()
-                more_bg.setCornerRadius(AndroidUtilities.dp(8))
-                more_bg.setColor(Theme.getColor(Theme.key_dialogButtonSelector))
-                btn_more.setBackground(more_bg)
-                btn_more.setClickable(True)
-                p_more = LinearLayout.LayoutParams(AndroidUtilities.dp(34), AndroidUtilities.dp(34))
-                p_more.setMargins(AndroidUtilities.dp(8), 0, 0, 0)
-
-                def make_more_click(target_p, st, up_fn):
-                    return lambda: show_proxy_menu(btn_more, target_p, st, up_fn)
-
-                _set_click_listener(btn_more, make_more_click(p, btn_state, card_updater_fn))
-                btns_row.addView(btn_more, p_more)
+                if msg_link:
+                    try:
+                        R_drawable = jclass("org.telegram.messenger.R$drawable")
+                        icon_res = int(getattr(R_drawable, "msg_openin", getattr(R_drawable, "msg_channel")))
+                        btn_post = create_icon_button(
+                            icon_res,
+                            Theme.getColor(Theme.key_dialogButtonSelector),
+                            Theme.getColor(Theme.key_windowBackgroundWhiteBlueText),
+                            lambda _v, ml=msg_link: _open_link(ml),
+                        )
+                        p_post = LinearLayout.LayoutParams(AndroidUtilities.dp(34), AndroidUtilities.dp(34))
+                        p_post.setMargins(AndroidUtilities.dp(8), 0, 0, 0)
+                        btns_row.addView(btn_post, p_post)
+                    except Exception:
+                        pass
 
                 card.addView(btns_row)
 
@@ -6855,6 +9044,7 @@ class Plugin(BasePlugin):
             scroll.addView(container)
             builder.setCustomView(scroll)
             bottom_sheet = builder.create()
+            sheet_ref[0] = bottom_sheet
             try:
                 bottom_sheet.setCanDismissWithSwipe(False)
             except Exception:
@@ -7165,7 +9355,7 @@ class Plugin(BasePlugin):
         lay.addView(tv)
 
         field = AndroidEditText(act)
-        field.setHint("@channel, @chat:42, https://t.me/...")
+        field.setHint("@channel, @chat:42, https://t.me/..., https://github.com/...")
         field.setSingleLine(False)
         field.setMaxLines(6)
         field.setTextSize(15.0)
@@ -7341,14 +9531,6 @@ class Plugin(BasePlugin):
         if channels:
             items.append(
                 Text(
-                    text=L.g("channel_manage_btn"),
-                    subtext=L.g("channel_manage_sub"),
-                    icon="msg_settings",
-                    on_click=lambda *args: self._show_channel_management_picker(*args),
-                )
-            )
-            items.append(
-                Text(
                     text=L.g("clear_channels"),
                     icon="msg_delete",
                     red=True,
@@ -7358,7 +9540,7 @@ class Plugin(BasePlugin):
 
         items.append(Divider())
         active_cnt = sum(1 for c in channels if c.get("enabled", True))
-        items.append(Header(text=f"Добавленные каналы ({active_cnt}/{len(channels)} активны)"))
+        items.append(Header(text=f"Каналы ({active_cnt}/{len(channels)}) — ▲/▼ приоритет, удерж. — настр."))
 
         if not channels:
             items.append(
@@ -7369,36 +9551,215 @@ class Plugin(BasePlugin):
             )
         else:
             plugin = self
-            for idx, ch in enumerate(channels):
-                disp = ch.get("display", ch.get("chat", ""))
-                ch_depth = _get_channel_depth_label(ch.get("flag", 1), self._get_depth_days())
-                is_en = bool(ch.get("enabled", True))
+            act, frag = _get_context_and_fragment()
+            if not act:
+                act = _get_act()
 
-                def make_toggle(cur_ch):
-                    def on_toggle(val):
-                        cur_ch["enabled"] = bool(val)
-                        plugin._save_channel_entry(cur_ch)
+            rendered_native = False
+            if act:
+                try:
+                    LinearLayout = jclass("android.widget.LinearLayout")
+                    TextView = jclass("android.widget.TextView")
+                    View = jclass("android.view.View")
+                    Gravity = jclass("android.view.Gravity")
+                    TypedValue = jclass("android.util.TypedValue")
+                    TextCheckCell = jclass("org.telegram.ui.Cells.TextCheckCell")
+                    Theme = jclass("org.telegram.ui.ActionBar.Theme")
+                    LayoutHelper = jclass("org.telegram.ui.Components.LayoutHelper")
+                    dp = AndroidUtilities.dp
+
+                    container = LinearLayout(act)
+                    container.setOrientation(LinearLayout.VERTICAL)
+                    container.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
+
+                    ch_items = list(channels)
+                    row_views = []
+
+                    class _ChannelLongClick(dynamic_proxy(View.OnLongClickListener)):
+                        def __init__(self, row_tag):
+                            super().__init__()
+                            self.row_tag = int(row_tag)
+
+                        def onLongClick(self, _v):
+                            pos = -1
+                            for idx_i, rv_i in enumerate(row_views):
+                                try:
+                                    if int(rv_i.getTag()) == self.row_tag:
+                                        pos = idx_i
+                                        break
+                                except Exception:
+                                    pass
+                            if 0 <= pos < len(ch_items):
+                                cur_act, cur_frag = _get_context_and_fragment(_v)
+                                if not cur_act:
+                                    cur_act = act
+                                plugin._show_channel_actions_dialog(ch_items[pos], cur_act, cur_frag or frag)
+                            return True
+
+                    def _move_channel(row_tag, delta):
+                        pos = -1
+                        for idx_i, rv_i in enumerate(row_views):
+                            try:
+                                if int(rv_i.getTag()) == row_tag:
+                                    pos = idx_i
+                                    break
+                            except Exception:
+                                pass
+                        new_pos = pos + delta
+                        if 0 <= pos < len(ch_items) and 0 <= new_pos < len(ch_items) and pos != new_pos:
+                            ch_items[pos], ch_items[new_pos] = ch_items[new_pos], ch_items[pos]
+                            row_views[pos], row_views[new_pos] = row_views[new_pos], row_views[pos]
+                            container.removeAllViews()
+                            for rv_item in row_views:
+                                container.addView(rv_item, LinearLayout.LayoutParams(-1, -2))
+                            plugin._set_channels_config(ch_items)
+
+                    for idx, ch in enumerate(ch_items):
+                        disp = ch.get("display", ch.get("chat", ""))
+                        ch_depth = _get_channel_depth_label(ch.get("flag", 1), self._get_depth_days())
+                        is_en = bool(ch.get("enabled", True))
+                        status_str = "Включен" if is_en else "Отключен"
+
+                        row = LinearLayout(act)
+                        row.setTag(idx)
+                        row.setOrientation(LinearLayout.HORIZONTAL)
+                        row.setGravity(Gravity.CENTER_VERTICAL)
                         try:
-                            from client_utils import get_last_fragment
-                            f = get_last_fragment()
-                            if f and hasattr(f, "rebuildUI"):
-                                f.rebuildUI()
+                            row.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
                         except Exception:
                             pass
-                    return on_toggle
 
-                ch_key = f"ch_sw_{ch.get('chat')}_{ch.get('topic_id')}_{idx}"
-                status_str = "Включен" if is_en else "Отключен"
+                        arrows_col = LinearLayout(act)
+                        arrows_col.setOrientation(LinearLayout.VERTICAL)
+                        arrows_col.setGravity(Gravity.CENTER)
 
-                items.append(
-                    Switch(
-                        key=ch_key,
-                        text=disp,
-                        subtext=f"{status_str} • {ch_depth}",
-                        default=is_en,
-                        on_change=make_toggle(ch),
+                        def _make_arrow(sym, r_tag, delta):
+                            tv = TextView(act)
+                            tv.setText(sym)
+                            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12)
+                            tv.setGravity(Gravity.CENTER)
+                            tv.setClickable(True)
+                            try:
+                                tv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
+                                tv.setBackground(Theme.createSelectorDrawable(Theme.getColor(Theme.key_listSelector), 2))
+                            except Exception:
+                                pass
+                            tv.setOnClickListener(OnClickListener(lambda _v, t=r_tag, d=delta: _move_channel(t, d)))
+                            return tv
+
+                        arrows_col.addView(_make_arrow("▲", idx, -1), LayoutHelper.createLinear(32, 22))
+                        arrows_col.addView(_make_arrow("▼", idx, 1), LayoutHelper.createLinear(32, 22))
+                        row.addView(arrows_col, LayoutHelper.createLinear(34, 46, Gravity.CENTER_VERTICAL, 6, 0, 0, 0))
+
+                        cell = TextCheckCell(act)
+                        try:
+                            cell.setBackground(Theme.getSelectorDrawable(False))
+                        except Exception:
+                            pass
+                        cell.setTextAndValueAndCheck(disp, f"{status_str} • {ch_depth}", is_en, False, idx < len(ch_items) - 1)
+
+                        def make_click(cur_ch, c_view):
+                            def on_click(_v):
+                                new_val = not bool(cur_ch.get("enabled", True))
+                                cur_ch["enabled"] = new_val
+                                plugin._set_channels_config(ch_items)
+                                c_depth = _get_channel_depth_label(cur_ch.get("flag", 1), plugin._get_depth_days())
+                                c_status = "Включен" if new_val else "Отключен"
+                                c_view.setTextAndValueAndCheck(cur_ch.get("display", cur_ch.get("chat", "")), f"{c_status} • {c_depth}", new_val, False, True)
+                            return on_click
+
+                        cell.setOnClickListener(OnClickListener(make_click(ch, cell)))
+                        cell.setOnLongClickListener(_ChannelLongClick(idx))
+                        row.addView(cell, LinearLayout.LayoutParams(0, -2, 1.0))
+
+                        row_views.append(row)
+                        container.addView(row, LinearLayout.LayoutParams(-1, -2))
+
+                    items.append(Custom(view=container))
+                    rendered_native = True
+                except Exception as e:
+                    self.log(f"reorderable channels python err: {e}")
+
+            if not rendered_native:
+                TextCheckCell = None
+                Theme = None
+                OnLongClickListener = None
+                if act:
+                    try:
+                        TextCheckCell = jclass("org.telegram.ui.Cells.TextCheckCell")
+                        Theme = jclass("org.telegram.ui.ActionBar.Theme")
+                        View = jclass("android.view.View")
+                        OnLongClickListener = View.OnLongClickListener
+                    except Exception:
+                        TextCheckCell = None
+
+                for idx, ch in enumerate(channels):
+                    disp = ch.get("display", ch.get("chat", ""))
+                    ch_depth = _get_channel_depth_label(ch.get("flag", 1), self._get_depth_days())
+                    is_en = bool(ch.get("enabled", True))
+                    status_str = "Включен" if is_en else "Отключен"
+
+                    if act and TextCheckCell is not None and OnLongClickListener is not None:
+                        try:
+                            cell = TextCheckCell(act)
+                            try:
+                                cell.setBackground(Theme.getSelectorDrawable(False))
+                            except Exception:
+                                pass
+                            cell.setTextAndValueAndCheck(disp, f"{status_str} • {ch_depth}", is_en, False, idx < len(channels) - 1)
+
+                            def make_click(cur_ch, c_view):
+                                def on_click(_v):
+                                    new_val = not bool(cur_ch.get("enabled", True))
+                                    cur_ch["enabled"] = new_val
+                                    plugin._save_channel_entry(cur_ch)
+                                    c_depth = _get_channel_depth_label(cur_ch.get("flag", 1), plugin._get_depth_days())
+                                    c_status = "Включен" if new_val else "Отключен"
+                                    c_view.setTextAndValueAndCheck(cur_ch.get("display", cur_ch.get("chat", "")), f"{c_status} • {c_depth}", new_val, False, True)
+                                return on_click
+
+                            class _ChannelLongClick(dynamic_proxy(OnLongClickListener)):
+                                def __init__(self, cur_ch):
+                                    super().__init__()
+                                    self.cur_ch = cur_ch
+
+                                def onLongClick(self, _v):
+                                    cur_act, cur_frag = _get_context_and_fragment(_v)
+                                    if not cur_act:
+                                        cur_act = act
+                                    plugin._show_channel_actions_dialog(self.cur_ch, cur_act, cur_frag or frag)
+                                    return True
+
+                            cell.setOnClickListener(OnClickListener(make_click(ch, cell)))
+                            cell.setOnLongClickListener(_ChannelLongClick(ch))
+                            items.append(Custom(view=cell))
+                            continue
+                        except Exception as e:
+                            self.log(f"channel TextCheckCell err: {e}")
+
+                    def make_toggle(cur_ch):
+                        def on_toggle(val):
+                            cur_ch["enabled"] = bool(val)
+                            plugin._save_channel_entry(cur_ch)
+                            try:
+                                from client_utils import get_last_fragment
+                                f = get_last_fragment()
+                                if f and hasattr(f, "rebuildUI"):
+                                    f.rebuildUI()
+                            except Exception:
+                                pass
+                        return on_toggle
+
+                    ch_key = f"ch_sw_{ch.get('chat')}_{ch.get('topic_id')}_{idx}"
+                    items.append(
+                        Switch(
+                            key=ch_key,
+                            text=disp,
+                            subtext=f"{status_str} • {ch_depth}",
+                            default=is_en,
+                            on_change=make_toggle(ch),
+                        )
                     )
-                )
 
         return items
 
@@ -7733,6 +10094,23 @@ class Plugin(BasePlugin):
             BulletinHelper.show_error(str(e))
 
     def _import_from_file_prompt(self, act):
+        if dex.loaded:
+            plugin = self
+            def on_picked():
+                try:
+                    content = dex.call("pyGetLastPickedFileContent")
+                    if content:
+                        run_on_ui_thread(lambda: plugin._import_proxies_from_raw_text(str(content)))
+                    else:
+                        run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("no_proxies_in_clip")))
+                except Exception as e:
+                    run_on_ui_thread(lambda: BulletinHelper.show_error(str(e)))
+            try:
+                if dex.call("pyOpenFilePicker", act, _make_runnable(on_picked)):
+                    return
+            except Exception as e:
+                self.log(f"pyOpenFilePicker error: {e}")
+
         from android.os import Environment
         pub_downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         txt_files = []

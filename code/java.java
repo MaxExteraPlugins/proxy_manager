@@ -41,8 +41,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionService;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -54,6 +56,7 @@ import org.telegram.ui.ActionBar.ActionBarMenu;
 import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Cells.HeaderCell;
 import org.telegram.ui.Cells.TextSettingsCell;
 import org.telegram.ui.Components.RecyclerListView;
 import androidx.recyclerview.widget.RecyclerView;
@@ -61,12 +64,14 @@ import androidx.recyclerview.widget.RecyclerView;
 public class Main {
     private static final String TAG = "ProxyManager";
     private static final java.util.concurrent.ConcurrentHashMap<String, String> GEO_CACHE = new java.util.concurrent.ConcurrentHashMap<String, String>();
-    public static final String VERSION = "1.0.38";
-    public static final int VERSION_CODE = 38;
+    public static final String VERSION = "1.0.72";
+    public static final int VERSION_CODE = 72;
 
     public static volatile boolean autoConnectEnabled = true;
     public static volatile Runnable onAutoConnectFallback = null;
     public static volatile Runnable onQuickSearchProxy = null;
+    public static volatile Runnable onFilePickedCallback = null;
+    public static volatile String lastPickedFileContent = "";
 
     public static void pySetQuickSearchCallback(Runnable cb) {
         onQuickSearchProxy = cb;
@@ -80,6 +85,28 @@ public class Main {
         } catch (Throwable t) {
             Log.e(TAG, "triggerQuickSearchProxy error", t);
         }
+    }
+
+    private static int getConnectionsHeaderRow(Object pla) {
+        if (pla == null) return -1;
+        try {
+            Field f = pla.getClass().getDeclaredField("connectionsHeaderRow");
+            f.setAccessible(true);
+            return f.getInt(pla);
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static int getShadowRow(Object pla) {
+        if (pla == null) return 1;
+        try {
+            Field f = pla.getClass().getDeclaredField("useProxyShadowRow");
+            f.setAccessible(true);
+            int v = f.getInt(pla);
+            if (v >= 0) return v;
+        } catch (Throwable ignored) {}
+        return 1;
     }
 
     private static int getProxyAddRow(Object pla) {
@@ -213,7 +240,99 @@ public class Main {
         } catch (Throwable t) {
             Log.e(TAG, "hook setProxySettings failed", t);
         }
-        hookProxyListActivity();
+        // ProxyListActivity hooks are managed from Python (BasePlugin.hook_method)
+        hookLaunchActivityResult();
+    }
+
+    private static void hookLaunchActivityResult() {
+        try {
+            Method m = LaunchActivity.class.getDeclaredMethod("onActivityResult", int.class, int.class, Intent.class);
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                public void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        int reqCode = (Integer) param.args[0];
+                        if (reqCode == 98765) {
+                            int resCode = (Integer) param.args[1];
+                            Intent data = (Intent) param.args[2];
+                            Activity act = (Activity) param.thisObject;
+                            if (resCode == Activity.RESULT_OK && data != null && data.getData() != null && act != null) {
+                                Uri uri = data.getData();
+                                InputStream is = null;
+                                try {
+                                    is = act.getContentResolver().openInputStream(uri);
+                                    if (is != null) {
+                                        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+                                        StringBuilder sb = new StringBuilder();
+                                        String line;
+                                        while ((line = br.readLine()) != null) {
+                                            sb.append(line).append("\n");
+                                        }
+                                        br.close();
+                                        lastPickedFileContent = sb.toString();
+                                        if (onFilePickedCallback != null) {
+                                            onFilePickedCallback.run();
+                                        }
+                                    }
+                                } catch (Throwable t) {
+                                    Log.e(TAG, "read picked file error", t);
+                                } finally {
+                                    if (is != null) {
+                                        try { is.close(); } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }
+                            param.setResult(null);
+                        }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "onActivityResult hook error", t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "hookLaunchActivityResult failed", t);
+        }
+    }
+
+    public static boolean pyOpenFilePicker(final Object ctxOrAct, final Runnable cb) {
+        try {
+            Activity act = null;
+            if (ctxOrAct instanceof Activity) {
+                act = (Activity) ctxOrAct;
+            } else if (ctxOrAct instanceof android.content.ContextWrapper) {
+                Context c = (Context) ctxOrAct;
+                while (c instanceof android.content.ContextWrapper) {
+                    if (c instanceof Activity) {
+                        act = (Activity) c;
+                        break;
+                    }
+                    c = ((android.content.ContextWrapper) c).getBaseContext();
+                }
+            }
+            if (act == null) {
+                act = LaunchActivity.instance;
+            }
+            if (act == null) return false;
+
+            onFilePickedCallback = cb;
+            lastPickedFileContent = "";
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            try {
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/plain", "application/octet-stream", "*/*"});
+            } catch (Throwable ignored) {}
+            act.startActivityForResult(intent, 98765);
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "pyOpenFilePicker error", t);
+            return false;
+        }
+    }
+
+    public static String pyGetLastPickedFileContent() {
+        return lastPickedFileContent != null ? lastPickedFileContent : "";
     }
 
     private static void hookProxyListActivity() {
@@ -226,30 +345,65 @@ public class Main {
                     try {
                         final BaseFragment fragment = (BaseFragment) param.thisObject;
                         if (fragment == null) return;
-                        ActionBar actionBar = fragment.getActionBar();
-                        if (actionBar != null) {
-                            ActionBarMenu menu = actionBar.createMenu();
-                            if (menu != null) {
-                                ActionBarMenuItem existing = menu.getItem(8899);
-                                if (existing == null) {
-                                    int iconRes = getDrawableRes("msg_settings");
-                                    ActionBarMenuItem item = menu.addItem(8899, iconRes);
-                                    if (item != null) {
-                                        item.setContentDescription(getSettingsButtonTitle());
-                                        item.setOnClickListener(new View.OnClickListener() {
+                        boolean menuAdded = false;
+                        try {
+                            Field sabField = BaseFragment.class.getDeclaredField("simpleActionBar");
+                            sabField.setAccessible(true);
+                            Object sab = sabField.get(fragment);
+                            if (sab != null) {
+                                Method createMenuM = sab.getClass().getMethod("createMenu");
+                                Object sMenu = createMenuM.invoke(sab);
+                                if (sMenu != null) {
+                                    Method getItemM = sMenu.getClass().getMethod("getItem", int.class);
+                                    Object existing = getItemM.invoke(sMenu, 8899);
+                                    View itemView = null;
+                                    if (existing == null) {
+                                        int iconRes = getDrawableRes("msg_settings");
+                                        Method addItemM = sMenu.getClass().getMethod("addItem", int.class, int.class);
+                                        itemView = (View) addItemM.invoke(sMenu, 8899, iconRes);
+                                    } else if (existing instanceof View) {
+                                        itemView = (View) existing;
+                                    }
+                                    if (itemView != null) {
+                                        itemView.setContentDescription(getSettingsButtonTitle());
+                                        itemView.setOnClickListener(new View.OnClickListener() {
+                                            @Override
+                                            public void onClick(View v) {
+                                                openProxyManagerSettings(fragment);
+                                            }
+                                        });
+                                        menuAdded = true;
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+
+                        if (!menuAdded) {
+                            ActionBar actionBar = fragment.getActionBar();
+                            if (actionBar != null) {
+                                ActionBarMenu menu = actionBar.createMenu();
+                                if (menu != null) {
+                                    ActionBarMenuItem existing = menu.getItem(8899);
+                                    if (existing == null) {
+                                        int iconRes = getDrawableRes("msg_settings");
+                                        ActionBarMenuItem item = menu.addItem(8899, iconRes);
+                                        if (item != null) {
+                                            item.setContentDescription(getSettingsButtonTitle());
+                                            item.setOnClickListener(new View.OnClickListener() {
+                                                @Override
+                                                public void onClick(View v) {
+                                                    openProxyManagerSettings(fragment);
+                                                }
+                                            });
+                                        }
+                                    } else {
+                                        existing.setOnClickListener(new View.OnClickListener() {
                                             @Override
                                             public void onClick(View v) {
                                                 openProxyManagerSettings(fragment);
                                             }
                                         });
                                     }
-                                } else {
-                                    existing.setOnClickListener(new View.OnClickListener() {
-                                        @Override
-                                        public void onClick(View v) {
-                                            openProxyManagerSettings(fragment);
-                                        }
-                                    });
                                 }
                             }
                         }
@@ -265,23 +419,20 @@ public class Main {
                                     @Override
                                     public void onItemClick(View view, int position) {
                                         try {
-                                            int addRow = getProxyAddRow(fragment);
+                                            int ins = getConnectionsHeaderRow(fragment);
                                             int rc = getRowCount(fragment);
-                                            if (addRow >= 0) {
-                                                if (position == addRow) {
+                                            if (ins >= 0) {
+                                                if (position == ins + 1) {
                                                     openProxyManagerSettings(fragment);
                                                     return;
-                                                } else if (position == addRow + 1) {
+                                                } else if (position == ins + 2) {
                                                     triggerQuickSearchProxy(fragment);
                                                     return;
-                                                } else if (position == addRow + 2) {
-                                                    if (orig != null) {
-                                                        orig.onItemClick(view, addRow);
-                                                    }
+                                                } else if (position == ins || position == ins + 3) {
                                                     return;
-                                                } else if (position > addRow + 2) {
+                                                } else if (position >= ins + 4) {
                                                     if (orig != null) {
-                                                        orig.onItemClick(view, position - 2);
+                                                        orig.onItemClick(view, position - 4);
                                                     }
                                                     return;
                                                 }
@@ -300,6 +451,30 @@ public class Main {
                                         }
                                     }
                                 });
+                                try {
+                                    Field longF = RecyclerListView.class.getDeclaredField("onItemLongClickListener");
+                                    longF.setAccessible(true);
+                                    final RecyclerListView.OnItemLongClickListener origLong = (RecyclerListView.OnItemLongClickListener) longF.get(lv);
+                                    if (origLong != null) {
+                                        lv.setOnItemLongClickListener(new RecyclerListView.OnItemLongClickListener() {
+                                            @Override
+                                            public boolean onItemClick(View view, int position) {
+                                                try {
+                                                    int ins = getConnectionsHeaderRow(fragment);
+                                                    if (ins >= 0) {
+                                                        if (position >= ins && position < ins + 4) {
+                                                            return false;
+                                                        }
+                                                        if (position >= ins + 4) {
+                                                            return origLong.onItemClick(view, position - 4);
+                                                        }
+                                                    }
+                                                } catch (Throwable ignored) {}
+                                                return origLong.onItemClick(view, position);
+                                            }
+                                        });
+                                    }
+                                } catch (Throwable ignored) {}
                             }
                         } catch (Throwable ignored) {}
                     } catch (Throwable t) {
@@ -314,11 +489,36 @@ public class Main {
                 @Override
                 public void afterHookedMethod(MethodHookParam param) {
                     try {
+                        Object pla = getPlaFromAdapter(param.thisObject);
+                        int ins = getConnectionsHeaderRow(pla);
                         int count = (Integer) param.getResult();
-                        param.setResult(count + 2);
+                        param.setResult(count + (ins >= 0 ? 4 : 2));
                     } catch (Throwable ignored) {}
                 }
             });
+
+            try {
+                Method getItemIdMethod = adapterClass.getMethod("getItemId", int.class);
+                XposedBridge.hookMethod(getItemIdMethod, new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object pla = getPlaFromAdapter(param.thisObject);
+                            int ins = getConnectionsHeaderRow(pla);
+                            int pos = (Integer) param.args[0];
+                            if (ins >= 0) {
+                                if (pos == ins) { param.setResult(-1001L); return; }
+                                if (pos == ins + 1) { param.setResult(-1002L); return; }
+                                if (pos == ins + 2) { param.setResult(-1003L); return; }
+                                if (pos == ins + 3) { param.setResult(-1004L); return; }
+                                if (pos >= ins + 4) {
+                                    param.args[0] = pos - 4;
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
 
             Method getItemViewTypeMethod = adapterClass.getMethod("getItemViewType", int.class);
             XposedBridge.hookMethod(getItemViewTypeMethod, new XC_MethodHook() {
@@ -327,16 +527,18 @@ public class Main {
                     try {
                         Object adapter = param.thisObject;
                         Object pla = getPlaFromAdapter(adapter);
-                        int addRow = getProxyAddRow(pla);
+                        int ins = getConnectionsHeaderRow(pla);
                         int rc = getRowCount(pla);
                         int pos = (Integer) param.args[0];
-                        if (addRow >= 0) {
-                            if (pos == addRow || pos == addRow + 1) {
-                                param.setResult(1); // 1 = TextSettingsCell
-                            } else if (pos == addRow + 2) {
-                                param.args[0] = addRow; // Systemic "Add Proxy"
-                            } else if (pos > addRow + 2) {
-                                param.args[0] = pos - 2;
+                        if (ins >= 0) {
+                            if (pos == ins) {
+                                param.setResult(2); // VIEW_TYPE_HEADER
+                            } else if (pos == ins + 1 || pos == ins + 2) {
+                                param.setResult(1); // VIEW_TYPE_TEXT_SETTING
+                            } else if (pos == ins + 3) {
+                                param.setResult(0); // VIEW_TYPE_SHADOW
+                            } else if (pos >= ins + 4) {
+                                param.args[0] = pos - 4;
                             }
                         } else {
                             if (pos == rc || pos == rc + 1) {
@@ -364,13 +566,18 @@ public class Main {
                                 int pos = vh.getAdapterPosition();
                                 Object adapter = param.thisObject;
                                 Object pla = getPlaFromAdapter(adapter);
-                                int addRow = getProxyAddRow(pla);
+                                int ins = getConnectionsHeaderRow(pla);
                                 int rc = getRowCount(pla);
-                                if (addRow >= 0) {
-                                    if (pos == addRow || pos == addRow + 1 || pos == addRow + 2) {
+                                if (ins >= 0) {
+                                    if (pos == ins + 1 || pos == ins + 2) {
                                         param.setResult(true);
-                                    } else if (pos > addRow + 2 && vh.itemView != null && vh.itemView.getClass().getSimpleName().contains("Proxy")) {
-                                        param.setResult(true);
+                                    } else if (pos == ins || pos == ins + 3) {
+                                        param.setResult(false);
+                                    } else if (pos >= ins + 4 && vh.itemView != null) {
+                                        String cls = vh.itemView.getClass().getSimpleName();
+                                        if (cls.contains("Proxy") || cls.contains("TextSettings") || cls.contains("TextCheck")) {
+                                            param.setResult(true);
+                                        }
                                     }
                                 } else {
                                     if (pos == rc || pos == rc + 1) {
@@ -384,11 +591,40 @@ public class Main {
             }
 
             Method onBindViewHolderMethod = null;
+            Method onBindViewHolderPayloadMethod = null;
             for (Method m : adapterClass.getDeclaredMethods()) {
-                if ("onBindViewHolder".equals(m.getName()) && m.getParameterTypes().length == 2) {
-                    onBindViewHolderMethod = m;
-                    break;
+                if ("onBindViewHolder".equals(m.getName())) {
+                    if (m.getParameterTypes().length == 2) {
+                        onBindViewHolderMethod = m;
+                    } else if (m.getParameterTypes().length == 3) {
+                        onBindViewHolderPayloadMethod = m;
+                    }
                 }
+            }
+            if (onBindViewHolderPayloadMethod != null) {
+                XposedBridge.hookMethod(onBindViewHolderPayloadMethod, new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            java.util.List<?> payloads = (java.util.List<?>) param.args[2];
+                            if (payloads != null && !payloads.isEmpty()) {
+                                int pos = (Integer) param.args[1];
+                                Object pla = getPlaFromAdapter(param.thisObject);
+                                int ins = getConnectionsHeaderRow(pla);
+                                if (ins >= 0) {
+                                    if (pos >= ins && pos < ins + 4) {
+                                        param.setResult(null);
+                                        return;
+                                    } else if (pos >= ins + 4) {
+                                        param.args[1] = pos - 4;
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "onBindViewHolder(3) before error", t);
+                        }
+                    }
+                });
             }
             final ThreadLocal<Integer> lastBindPos = new ThreadLocal<Integer>();
             if (onBindViewHolderMethod != null) {
@@ -400,13 +636,19 @@ public class Main {
                             lastBindPos.set(pos);
                             Object adapter = param.thisObject;
                             Object pla = getPlaFromAdapter(adapter);
+                            int ins = getConnectionsHeaderRow(pla);
                             int addRow = getProxyAddRow(pla);
+                            int shRow = getShadowRow(pla);
                             int rc = getRowCount(pla);
-                            if (addRow >= 0) {
-                                if (pos == addRow || pos == addRow + 1 || pos == addRow + 2) {
-                                    param.args[1] = addRow;
-                                } else if (pos > addRow + 2) {
-                                    param.args[1] = pos - 2;
+                            if (ins >= 0) {
+                                if (pos == ins) {
+                                    param.args[1] = ins;
+                                } else if (pos == ins + 1 || pos == ins + 2) {
+                                    param.args[1] = addRow >= 0 ? addRow : ins;
+                                } else if (pos == ins + 3) {
+                                    param.args[1] = shRow >= 0 ? shRow : 1;
+                                } else if (pos >= ins + 4) {
+                                    param.args[1] = pos - 4;
                                 }
                             } else {
                                 if (pos >= rc) {
@@ -424,14 +666,20 @@ public class Main {
                             int pos = extra != null ? extra : (Integer) param.args[1];
                             Object adapter = param.thisObject;
                             final BaseFragment pla = (BaseFragment) getPlaFromAdapter(adapter);
-                            int addRow = getProxyAddRow(pla);
+                            int ins = getConnectionsHeaderRow(pla);
                             int rc = getRowCount(pla);
 
                             RecyclerView.ViewHolder vh = (RecyclerView.ViewHolder) param.args[0];
-                            if (vh != null && vh.itemView instanceof TextSettingsCell) {
+                            if (vh == null) return;
+
+                            if (ins >= 0 && pos == ins && vh.itemView instanceof HeaderCell) {
+                                HeaderCell hc = (HeaderCell) vh.itemView;
+                                hc.setText("Proxy Manager");
+                                try { hc.setText2(null); } catch (Throwable ignored) {}
+                            } else if (vh.itemView instanceof TextSettingsCell) {
                                 TextSettingsCell cell = (TextSettingsCell) vh.itemView;
-                                if (addRow >= 0) {
-                                    if (pos == addRow) {
+                                if (ins >= 0) {
+                                    if (pos == ins + 1) {
                                         cell.setText(getSettingsButtonTitle(), true);
                                         cell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
                                         cell.setOnClickListener(new View.OnClickListener() {
@@ -440,8 +688,8 @@ public class Main {
                                                 openProxyManagerSettings(pla);
                                             }
                                         });
-                                    } else if (pos == addRow + 1) {
-                                        cell.setText(getQuickSearchButtonTitle(), true);
+                                    } else if (pos == ins + 2) {
+                                        cell.setText(getQuickSearchButtonTitle(), false);
                                         cell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
                                         cell.setOnClickListener(new View.OnClickListener() {
                                             @Override
@@ -1249,9 +1497,19 @@ public class Main {
             Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
             Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
             Object proxyInfo = ctor.newInstance(settings);
+            try {
+                Method addM = ProxyController.class.getMethod("addProxy", piClass);
+                Object added = addM.invoke(pc, proxyInfo);
+                if (added != null) {
+                    proxyInfo = added;
+                }
+            } catch (Throwable ignored) {}
             Method setCurM = ProxyController.class.getMethod("setCurrentProxy", piClass);
             setCurM.invoke(pc, proxyInfo);
             pc.saveProxyList();
+            try {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+            } catch (Throwable ignored) {}
         } catch (Throwable t) {
             Log.e(TAG, "applyProxySettings error", t);
         }
@@ -1614,6 +1872,236 @@ public class Main {
         return added;
     }
 
+    public static volatile String lastChannelOrderJson = "";
+    public static volatile int lastChannelLongClickIdx = -1;
+
+    public static String pyGetLastChannelOrderJson() {
+        return lastChannelOrderJson != null ? lastChannelOrderJson : "";
+    }
+
+    public static int pyGetLastChannelLongClickIdx() {
+        return lastChannelLongClickIdx;
+    }
+
+    public static View pyCreateReorderableChannelsView(
+            final Context ctx,
+            final String channelsJson,
+            final int defaultDepthDays,
+            final Runnable onChanged,
+            final Runnable onLongClick) {
+        try {
+            final org.json.JSONArray arr = new org.json.JSONArray(channelsJson != null ? channelsJson : "[]");
+            final java.util.ArrayList<org.json.JSONObject> items = new java.util.ArrayList<org.json.JSONObject>();
+            for (int i = 0; i < arr.length(); i++) {
+                items.add(arr.getJSONObject(i));
+            }
+
+            final android.widget.LinearLayout container = new android.widget.LinearLayout(ctx);
+            container.setOrientation(android.widget.LinearLayout.VERTICAL);
+            container.setLayoutParams(new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            boolean ru = true;
+            try {
+                Locale loc = LocaleController.getInstance().getCurrentLocale();
+                String lang = loc != null ? loc.getLanguage() : "";
+                ru = lang != null && (lang.toLowerCase().startsWith("ru") || lang.toLowerCase().startsWith("uk") || lang.toLowerCase().startsWith("be"));
+            } catch (Throwable ignored) {}
+            final boolean isRu = ru;
+
+            final Runnable notifySave = new Runnable() {
+                @Override
+                public void run() {
+                    org.json.JSONArray out = new org.json.JSONArray();
+                    for (org.json.JSONObject o : items) out.put(o);
+                    lastChannelOrderJson = out.toString();
+                    if (onChanged != null) {
+                        onChanged.run();
+                    }
+                }
+            };
+
+            final java.util.ArrayList<android.view.View> rowViews = new java.util.ArrayList<android.view.View>();
+
+            for (int i = 0; i < items.size(); i++) {
+                final org.json.JSONObject item = items.get(i);
+                final android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
+                row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                row.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(10), AndroidUtilities.dp(16), AndroidUtilities.dp(10));
+                row.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+                try {
+                    row.setBackground(Theme.getSelectorDrawable(false));
+                } catch (Throwable ignored) {}
+
+                android.widget.TextView handle = new android.widget.TextView(ctx);
+                handle.setText("≡");
+                handle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 22);
+                handle.setGravity(android.view.Gravity.CENTER);
+                try {
+                    handle.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon));
+                } catch (Throwable ignored) {}
+                android.widget.LinearLayout.LayoutParams hLp = new android.widget.LinearLayout.LayoutParams(
+                        AndroidUtilities.dp(38), AndroidUtilities.dp(38));
+                hLp.rightMargin = AndroidUtilities.dp(6);
+                row.addView(handle, hLp);
+
+                android.widget.LinearLayout textCol = new android.widget.LinearLayout(ctx);
+                textCol.setOrientation(android.widget.LinearLayout.VERTICAL);
+
+                android.widget.TextView titleTv = new android.widget.TextView(ctx);
+                titleTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16);
+                titleTv.setSingleLine(true);
+                titleTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                try {
+                    titleTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+                } catch (Throwable ignored) {}
+                textCol.addView(titleTv);
+
+                final android.widget.TextView subTv = new android.widget.TextView(ctx);
+                subTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 13);
+                subTv.setSingleLine(true);
+                subTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                try {
+                    subTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
+                } catch (Throwable ignored) {}
+                textCol.addView(subTv);
+
+                android.widget.LinearLayout.LayoutParams tLp = new android.widget.LinearLayout.LayoutParams(
+                        0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+                tLp.rightMargin = AndroidUtilities.dp(10);
+                row.addView(textCol, tLp);
+
+                final org.telegram.ui.Components.Switch sw = new org.telegram.ui.Components.Switch(ctx);
+                sw.setClickable(false);
+                sw.setFocusable(false);
+                row.addView(sw, new android.widget.LinearLayout.LayoutParams(
+                        AndroidUtilities.dp(37), AndroidUtilities.dp(20)));
+
+                final int flag = item.optInt("flag", 1);
+                String depthStr;
+                if (flag == 1) depthStr = isRu ? ("По умолч. (" + defaultDepthDays + " дн.)") : ("Default (" + defaultDepthDays + "d)");
+                else if (flag == 0) depthStr = isRu ? "Только последний пост" : "Last post only";
+                else if (flag == 2) depthStr = isRu ? "1 день" : "1 day";
+                else if (flag == 3) depthStr = isRu ? "3 дня" : "3 days";
+                else if (flag == 4) depthStr = isRu ? "7 дней" : "7 days";
+                else depthStr = isRu ? (defaultDepthDays + " дн.") : (defaultDepthDays + "d");
+                final String finalDepth = depthStr;
+
+                String disp = item.optString("display", item.optString("chat", ""));
+                boolean enabled = item.optBoolean("enabled", true);
+                titleTv.setText(disp);
+                subTv.setText((enabled ? (isRu ? "Включен" : "Enabled") : (isRu ? "Отключен" : "Disabled")) + " • " + finalDepth);
+                sw.setChecked(enabled, false);
+
+                row.setOnClickListener(new android.view.View.OnClickListener() {
+                    @Override
+                    public void onClick(android.view.View v) {
+                        boolean nv = !item.optBoolean("enabled", true);
+                        try { item.put("enabled", nv); } catch (Throwable ignored) {}
+                        sw.setChecked(nv, true);
+                        subTv.setText((nv ? (isRu ? "Включен" : "Enabled") : (isRu ? "Отключен" : "Disabled")) + " • " + finalDepth);
+                        notifySave.run();
+                    }
+                });
+
+                row.setOnLongClickListener(new android.view.View.OnLongClickListener() {
+                    @Override
+                    public boolean onLongClick(android.view.View v) {
+                        int pos = rowViews.indexOf(row);
+                        if (pos >= 0 && onLongClick != null) {
+                            lastChannelLongClickIdx = pos;
+                            onLongClick.run();
+                        }
+                        return true;
+                    }
+                });
+
+                handle.setOnTouchListener(new android.view.View.OnTouchListener() {
+                    private float lastRawY = 0f;
+                    private boolean dragging = false;
+
+                    @Override
+                    public boolean onTouch(android.view.View v, android.view.MotionEvent ev) {
+                        int action = ev.getActionMasked();
+                        if (action == android.view.MotionEvent.ACTION_DOWN) {
+                            dragging = true;
+                            lastRawY = ev.getRawY();
+                            try {
+                                android.view.ViewParent p = container.getParent();
+                                while (p != null) {
+                                    p.requestDisallowInterceptTouchEvent(true);
+                                    p = p.getParent();
+                                }
+                            } catch (Throwable ignored) {}
+                            try {
+                                row.setElevation(AndroidUtilities.dp(6));
+                                row.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                                row.bringToFront();
+                            } catch (Throwable ignored) {}
+                            return true;
+                        } else if (action == android.view.MotionEvent.ACTION_MOVE && dragging) {
+                            float curY = ev.getRawY();
+                            float dy = curY - lastRawY;
+                            lastRawY = curY;
+                            float newTy = row.getTranslationY() + dy;
+                            row.setTranslationY(newTy);
+
+                            int idx = rowViews.indexOf(row);
+                            int rowH = row.getHeight() > 0 ? row.getHeight() : AndroidUtilities.dp(58);
+                            if (newTy > rowH * 0.55f && idx >= 0 && idx < rowViews.size() - 1) {
+                                int nextIdx = idx + 1;
+                                java.util.Collections.swap(items, idx, nextIdx);
+                                java.util.Collections.swap(rowViews, idx, nextIdx);
+                                container.removeView(row);
+                                container.addView(row, nextIdx);
+                                row.setTranslationY(newTy - rowH);
+                            } else if (newTy < -rowH * 0.55f && idx > 0) {
+                                int prevIdx = idx - 1;
+                                java.util.Collections.swap(items, idx, prevIdx);
+                                java.util.Collections.swap(rowViews, idx, prevIdx);
+                                container.removeView(row);
+                                container.addView(row, prevIdx);
+                                row.setTranslationY(newTy + rowH);
+                            }
+                            return true;
+                        } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                            if (dragging) {
+                                dragging = false;
+                                try {
+                                    android.view.ViewParent p = container.getParent();
+                                    while (p != null) {
+                                        p.requestDisallowInterceptTouchEvent(false);
+                                        p = p.getParent();
+                                    }
+                                } catch (Throwable ignored) {}
+                                row.animate().translationY(0f).setDuration(150).start();
+                                try {
+                                    row.setElevation(0f);
+                                    row.setBackground(Theme.getSelectorDrawable(false));
+                                } catch (Throwable ignored) {}
+                                notifySave.run();
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+
+                rowViews.add(row);
+                container.addView(row);
+            }
+
+            return container;
+        } catch (Throwable t) {
+            Log.e(TAG, "pyCreateReorderableChannelsView error", t);
+            return null;
+        }
+    }
+
     public static void pyOpenProxyInTelegram(Context context, String link) {
         try {
             if (link == null || link.isEmpty() || context == null) return;
@@ -1860,39 +2348,34 @@ public class Main {
         }
     }
 
+    private static final java.util.concurrent.Semaphore REAL_CHECK_SEM = new java.util.concurrent.Semaphore(12);
+
     private static int checkProxyReal(final ProxySettings settings, int timeoutMs) {
         if (settings == null || !settings.isValid()) return -1;
+        boolean acquired = false;
         try {
+            acquired = REAL_CHECK_SEM.tryAcquire(15000L, TimeUnit.MILLISECONDS);
             final long[] result = new long[]{-1L};
             final CountDownLatch latch = new CountDownLatch(1);
             final int account = UserConfig.selectedAccount;
-            AndroidUtilities.runOnUIThread(new Runnable() {
+            ConnectionsManager.getInstance(account).checkProxy(settings, new RequestTimeDelegate() {
                 @Override
-                public void run() {
-                    try {
-                        long reqId = ConnectionsManager.getInstance(account).checkProxy(settings, new RequestTimeDelegate() {
-                            @Override
-                            public void run(long time) {
-                                result[0] = time;
-                                latch.countDown();
-                            }
-                        });
-                        if (reqId == 0 && settings.getType() != ProxySettings.Type.WEB) {
-                            latch.countDown();
-                        }
-                    } catch (Throwable t) {
-                        Log.e(TAG, "checkProxyReal UI dispatch error", t);
-                        latch.countDown();
-                    }
+                public void run(long time) {
+                    result[0] = time;
+                    latch.countDown();
                 }
             });
-            long waitMs = Math.max(7000L, (long) timeoutMs * 2L);
+            long waitMs = Math.max(8000L, (long) timeoutMs * 2L);
             boolean finished = latch.await(waitMs, TimeUnit.MILLISECONDS);
             if (!finished) return -1;
             return result[0] >= 0 ? (int) result[0] : -1;
         } catch (Throwable t) {
             Log.e(TAG, "checkProxyReal error", t);
-            return -1;
+            return -2;
+        } finally {
+            if (acquired) {
+                REAL_CHECK_SEM.release();
+            }
         }
     }
 
@@ -1905,6 +2388,7 @@ public class Main {
             int threads = Math.min(16, Math.max(2, len));
             ExecutorService executor = Executors.newFixedThreadPool(threads);
             List<Future<JSONObject>> futures = new ArrayList<Future<JSONObject>>();
+            final List<JSONObject> tcpFallback = Collections.synchronizedList(new ArrayList<JSONObject>());
 
             for (int i = 0; i < len; i++) {
                 final JSONObject item = arr.getJSONObject(i);
@@ -1921,18 +2405,28 @@ public class Main {
                             }
                             if (server.isEmpty() || port <= 0) return null;
 
-                            // Stage 1: fast TCP pre-filter
-                            int tcpPing = pyCheckProxy(type, server, port, Math.min(finalTimeout, 1500));
+                            // Stage 1: TCP pre-filter (3s max so slower valid proxies aren't dropped)
+                            int tcpPing = pyCheckProxy(type, server, port, Math.min(finalTimeout, 3000));
                             if (tcpPing < 0) return null;
 
-                            // Stage 2: real Telegram native checkProxy verification
+                            JSONObject tcpRes = new JSONObject(item.toString());
+                            tcpRes.put("ping", tcpPing);
+                            tcpFallback.add(tcpRes);
+
+                            // Stage 2: real Telegram native checkProxy verification (fallback to tcpPing if native fails for all)
                             String link = item.optString("link", "");
                             if (link.isEmpty()) link = item.optString("url", "");
                             ProxySettings ps = parseProxySettingsFromLink(link);
                             int realPing = tcpPing;
                             if (ps != null && ps.isValid()) {
-                                realPing = checkProxyReal(ps, finalTimeout);
-                                if (realPing < 0) return null;
+                                int nativeRes = checkProxyReal(ps, finalTimeout);
+                                if (nativeRes == -2) {
+                                    realPing = tcpPing;
+                                } else if (nativeRes < 0) {
+                                    return null;
+                                } else {
+                                    realPing = nativeRes;
+                                }
                             }
 
                             JSONObject res = new JSONObject(item.toString());
@@ -1954,6 +2448,10 @@ public class Main {
                         alive.add(res);
                     }
                 } catch (Throwable ignored) {}
+            }
+
+            if (alive.isEmpty() && !tcpFallback.isEmpty()) {
+                alive.addAll(tcpFallback);
             }
 
             Collections.sort(alive, new Comparator<JSONObject>() {
@@ -1990,6 +2488,122 @@ public class Main {
 
     public static String pyBatchCheck(String jsonProxies, long timeoutMs) {
         return pyBatchCheck(jsonProxies, (int) timeoutMs);
+    }
+
+    public static String pyBatchCheckFirstAlive(String jsonProxies, int timeoutMs, boolean skipAdded) {
+        try {
+            JSONArray arr = new JSONArray(jsonProxies);
+            int len = arr.length();
+            if (len == 0) return "";
+
+            java.util.HashSet<String> existingKeys = new java.util.HashSet<String>();
+            if (skipAdded) {
+                try {
+                    ProxyController pc = ProxyController.getInstance();
+                    ArrayList<?> curList = pc.getProxyList();
+                    Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+                    Field settingsF = piClass.getField("settings");
+                    if (curList != null) {
+                        for (int i = 0; i < curList.size(); i++) {
+                            Object pi = curList.get(i);
+                            if (pi == null) continue;
+                            ProxySettings eps = (ProxySettings) settingsF.get(pi);
+                            if (eps != null && eps.getAddress() != null) {
+                                existingKeys.add((eps.getAddress() + ":" + eps.getPort()).toLowerCase());
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            List<JSONObject> toCheck = new ArrayList<JSONObject>();
+            for (int i = 0; i < len; i++) {
+                JSONObject item = arr.getJSONObject(i);
+                String srv = item.optString("server", "").trim();
+                int prt = item.optInt("port", 443);
+                if (prt <= 0) prt = 443;
+                if (srv.isEmpty()) continue;
+                if (skipAdded && existingKeys.contains((srv + ":" + prt).toLowerCase())) {
+                    continue;
+                }
+                toCheck.add(item);
+            }
+            if (toCheck.isEmpty()) return "";
+
+            int threads = Math.min(16, Math.max(2, toCheck.size()));
+            ExecutorService executor = Executors.newFixedThreadPool(threads);
+            CompletionService<JSONObject> cs = new ExecutorCompletionService<JSONObject>(executor);
+            final int finalTimeout = timeoutMs;
+            final java.util.concurrent.atomic.AtomicReference<JSONObject> tcpFallbackWinner = new java.util.concurrent.atomic.AtomicReference<JSONObject>(null);
+
+            for (final JSONObject item : toCheck) {
+                cs.submit(new Callable<JSONObject>() {
+                    @Override
+                    public JSONObject call() {
+                        try {
+                            String type = item.optString("type", "MTProto");
+                            String server = item.optString("server", "");
+                            int port = item.optInt("port", 0);
+                            if (port <= 0 && "WebProxy".equalsIgnoreCase(type)) port = 443;
+                            if (server.isEmpty() || port <= 0) return null;
+
+                            int tcpPing = pyCheckProxy(type, server, port, Math.min(finalTimeout, 2500));
+                            if (tcpPing < 0) return null;
+
+                            try {
+                                JSONObject fb = new JSONObject(item.toString());
+                                fb.put("ping", tcpPing);
+                                tcpFallbackWinner.compareAndSet(null, fb);
+                            } catch (Throwable ignored) {}
+
+                            String link = item.optString("link", "");
+                            if (link.isEmpty()) link = item.optString("url", "");
+                            ProxySettings ps = parseProxySettingsFromLink(link);
+                            int realPing = tcpPing;
+                            if (ps != null && ps.isValid()) {
+                                int nativeRes = checkProxyReal(ps, finalTimeout);
+                                if (nativeRes == -2) {
+                                    realPing = tcpPing;
+                                } else if (nativeRes < 0) {
+                                    return null;
+                                } else {
+                                    realPing = nativeRes;
+                                }
+                            }
+
+                            JSONObject res = new JSONObject(item.toString());
+                            res.put("ping", realPing);
+                            return res;
+                        } catch (Throwable ignored) {}
+                        return null;
+                    }
+                });
+            }
+
+            JSONObject winner = null;
+            for (int i = 0; i < toCheck.size(); i++) {
+                try {
+                    Future<JSONObject> f = cs.take();
+                    JSONObject r = f.get();
+                    if (r != null) {
+                        winner = r;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            executor.shutdownNow();
+            if (winner == null) {
+                winner = tcpFallbackWinner.get();
+            }
+            return winner != null ? winner.toString() : "";
+        } catch (Throwable t) {
+            Log.e(TAG, "pyBatchCheckFirstAlive error", t);
+            return "";
+        }
+    }
+
+    public static String pyBatchCheckFirstAlive(String jsonProxies, long timeoutMs, boolean skipAdded) {
+        return pyBatchCheckFirstAlive(jsonProxies, (int) timeoutMs, skipAdded);
     }
 
     public static String pyExportProxies() {
@@ -2179,8 +2793,13 @@ public class Main {
 
             final Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
             final Field settingsF = piClass.getField("settings");
-            final Field availF = piClass.getField("available");
-            final Field availTimeF = piClass.getField("availableCheckTime");
+            Field af = null, cf = null, atf = null;
+            try { af = piClass.getField("available"); } catch (Throwable ignored) {}
+            try { cf = piClass.getField("checking"); } catch (Throwable ignored) {}
+            try { atf = piClass.getField("availableCheckTime"); } catch (Throwable ignored) {}
+            final Field availF = af;
+            final Field checkingF = cf;
+            final Field availTimeF = atf;
 
             Method curM = ProxyController.class.getMethod("getCurrentProxy");
             Object curPi = null;
@@ -2222,26 +2841,26 @@ public class Main {
                                 return true;
                             }
 
-                            // If Telegram confirmed it working within the last 30 minutes, it is 100% alive!
-                            try {
-                                boolean av = availF.getBoolean(pi);
-                                long avTime = availTimeF.getLong(pi);
-                                if (av && avTime > 0 && (SystemClock.elapsedRealtime() - avTime < 1800000)) {
-                                    return true;
-                                }
-                            } catch (Throwable ignored) {}
+                            if (availF != null && checkingF != null && availTimeF != null) {
+                                try {
+                                    boolean av = availF.getBoolean(pi);
+                                    boolean chk = checkingF.getBoolean(pi);
+                                    long avTime = availTimeF.getLong(pi);
+                                    if (!chk && avTime > 0 && !av) {
+                                        return false;
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
 
                             String type = ps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (ps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
                             int port = ps.getPort() > 0 ? ps.getPort() : 443;
-                            int ping = pyCheckProxy(type, ps.getAddress(), port, Math.min(effectiveTimeout, 1500));
+                            int ping = pyCheckProxy(type, ps.getAddress(), port, Math.min(effectiveTimeout, 2500));
                             if (ping < 0) {
-                                // Retry once to prevent false drops on mobile network jitter
-                                ping = pyCheckProxy(type, ps.getAddress(), port, 2000);
+                                ping = pyCheckProxy(type, ps.getAddress(), port, 2500);
                             }
-                            if (ping >= 0) {
-                                ping = checkProxyReal(ps, effectiveTimeout);
-                            }
-                            return ping >= 0;
+                            if (ping < 0) return false;
+                            int realPing = checkProxyReal(ps, effectiveTimeout);
+                            return realPing >= 0;
                         } catch (Throwable ignored) {
                             return false;
                         }
@@ -2268,9 +2887,8 @@ public class Main {
                 }
             }
 
-            int deleted = 0;
+            final java.util.ArrayList<Object> toDelete = new java.util.ArrayList<Object>();
             int kept = 0;
-            Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
             for (int i = 0; i < snapshot.size(); i++) {
                 Object pi = snapshot.get(i);
                 if (pi == null || pi == currentActivePi) {
@@ -2284,23 +2902,69 @@ public class Main {
                 if (alive) {
                     kept++;
                 } else {
-                    delM.invoke(pc, pi);
-                    deleted++;
+                    toDelete.add(pi);
                 }
             }
-            if (deleted > 0) {
-                try {
-                    Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
-                    syncM.setAccessible(true);
-                    syncM.invoke(pc);
-                } catch (Throwable ignored) {}
-                pc.saveProxyList();
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
+
+            final int[] deletedCount = new int[]{0};
+            if (!toDelete.isEmpty()) {
+                final CountDownLatch delLatch = new CountDownLatch(1);
+                AndroidUtilities.runOnUIThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Method delM = null;
+                            try {
+                                delM = ProxyController.class.getMethod("deleteProxy", piClass);
+                            } catch (Throwable ignored) {}
+                            ArrayList<?> internalList = null;
+                            try {
+                                Field f = ProxyController.class.getDeclaredField("proxyList");
+                                f.setAccessible(true);
+                                internalList = (ArrayList<?>) f.get(pc);
+                            } catch (Throwable ignored) {}
+
+                            for (int i = 0; i < toDelete.size(); i++) {
+                                Object pi = toDelete.get(i);
+                                boolean removed = false;
+                                if (delM != null) {
+                                    try {
+                                        delM.invoke(pc, pi);
+                                        removed = true;
+                                    } catch (Throwable ignored) {}
+                                }
+                                if (internalList != null) {
+                                    try {
+                                        if (internalList.remove(pi)) removed = true;
+                                    } catch (Throwable ignored) {}
+                                }
+                                try {
+                                    if (SharedConfig.proxyList != null && SharedConfig.proxyList.remove(pi)) {
+                                        removed = true;
+                                    }
+                                } catch (Throwable ignored) {}
+                                if (removed) deletedCount[0]++;
+                            }
+                            try {
+                                Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
+                                syncM.setAccessible(true);
+                                syncM.invoke(pc);
+                            } catch (Throwable ignored) {}
+                            pc.saveProxyList();
+                            try {
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            } catch (Throwable ignored) {}
+                        } catch (Throwable t) {
+                            Log.e(TAG, "pyRemoveDeadProxies UI delete error", t);
+                        } finally {
+                            delLatch.countDown();
+                        }
+                    }
+                });
+                delLatch.await(10000L, TimeUnit.MILLISECONDS);
             }
             JSONObject res = new JSONObject();
-            res.put("deleted", deleted);
+            res.put("deleted", deletedCount[0]);
             res.put("kept", kept);
             return res.toString();
         } catch (Throwable t) {
