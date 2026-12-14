@@ -63,11 +63,74 @@ import androidx.recyclerview.widget.RecyclerView;
 
 public class Main {
     private static final String TAG = "ProxyManager";
+    private static final int MAX_GEO_CACHE = 500;
     private static final java.util.concurrent.ConcurrentHashMap<String, String> GEO_CACHE = new java.util.concurrent.ConcurrentHashMap<String, String>();
-    public static final String VERSION = "1.0.72";
-    public static final int VERSION_CODE = 72;
+    public static final String VERSION = "1.0.79";
+    public static final int VERSION_CODE = 79;
+
+    private static volatile boolean loaded = false;
+    private static final java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook> sHooks = new java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook>();
+    private static final ExecutorService sTcpPool = createBoundedPool(16, "PM-TCP");
+    private static final ExecutorService sRealPool = createBoundedPool(6, "PM-Real");
+    private static final ExecutorService sBgPool = createBoundedPool(4, "PM-BG");
+
+    private static volatile boolean sPhotoViewerInit = false;
+    private static Method sPvGetInstanceM = null;
+    private static Method sPvIsVisibleM = null;
+    private static Method sPvGetCurMsgM = null;
+    private static volatile Method sChatGetDialogIdM = null;
+
+    private static volatile boolean sFileLoaderInit = false;
+    private static Field sFlLoadOpPathsF = null;
+    private static Field sFlUploadOpPathsF = null;
+    private static Field sFlUploadOpPathsEncF = null;
+
+    private static volatile boolean sLoadOpInit = false;
+    private static Field sLoadOpStateF = null;
+    private static Field sLoadOpPausedF = null;
+    private static Field sLoadOpParentF = null;
+    private static Field sLoadOpBytesF = null;
+
+    private static volatile boolean sUploadOpInit = false;
+    private static Field sUploadOpStartedF = null;
+    private static Field sUploadOpStateF = null;
+    private static Field sUploadOpTotalF = null;
+    private static Field sUploadOpBytesF = null;
+
+    private static ExecutorService createBoundedPool(int threads, final String prefix) {
+        java.util.concurrent.ThreadPoolExecutor ex = new java.util.concurrent.ThreadPoolExecutor(
+                threads, threads, 30L, TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+                new java.util.concurrent.ThreadFactory() {
+                    private final java.util.concurrent.atomic.AtomicInteger idx = new java.util.concurrent.atomic.AtomicInteger(1);
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, prefix + "-" + idx.getAndIncrement());
+                        t.setDaemon(true);
+                        return t;
+                    }
+                });
+        ex.allowCoreThreadTimeOut(true);
+        return ex;
+    }
+
+    private static void putGeoCache(String key, String value) {
+        if (key == null || value == null) return;
+        if (GEO_CACHE.size() >= MAX_GEO_CACHE) {
+            java.util.Iterator<String> it = ((java.util.Map<String, String>) GEO_CACHE).keySet().iterator();
+            int toRemove = GEO_CACHE.size() - (MAX_GEO_CACHE - 100);
+            while (it.hasNext() && toRemove > 0) {
+                it.next();
+                it.remove();
+                toRemove--;
+            }
+        }
+        GEO_CACHE.put(key, value);
+    }
 
     public static volatile boolean autoConnectEnabled = true;
+    private static volatile boolean internalApplyingProxy = false;
+    private static volatile boolean lastKnownProxyEnabled = false;
     public static volatile Runnable onAutoConnectFallback = null;
     public static volatile Runnable onQuickSearchProxy = null;
     public static volatile Runnable onFilePickedCallback = null;
@@ -84,61 +147,6 @@ public class Main {
             }
         } catch (Throwable t) {
             Log.e(TAG, "triggerQuickSearchProxy error", t);
-        }
-    }
-
-    private static int getConnectionsHeaderRow(Object pla) {
-        if (pla == null) return -1;
-        try {
-            Field f = pla.getClass().getDeclaredField("connectionsHeaderRow");
-            f.setAccessible(true);
-            return f.getInt(pla);
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
-    private static int getShadowRow(Object pla) {
-        if (pla == null) return 1;
-        try {
-            Field f = pla.getClass().getDeclaredField("useProxyShadowRow");
-            f.setAccessible(true);
-            int v = f.getInt(pla);
-            if (v >= 0) return v;
-        } catch (Throwable ignored) {}
-        return 1;
-    }
-
-    private static int getProxyAddRow(Object pla) {
-        if (pla == null) return -1;
-        try {
-            Field f = pla.getClass().getDeclaredField("proxyAddRow");
-            f.setAccessible(true);
-            return f.getInt(pla);
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
-    private static int getRowCount(Object pla) {
-        if (pla == null) return 0;
-        try {
-            Field f = pla.getClass().getDeclaredField("rowCount");
-            f.setAccessible(true);
-            return f.getInt(pla);
-        } catch (Throwable t) {
-            return 0;
-        }
-    }
-
-    private static Object getPlaFromAdapter(Object adapter) {
-        if (adapter == null) return null;
-        try {
-            Field this0Field = adapter.getClass().getDeclaredField("this$0");
-            this0Field.setAccessible(true);
-            return this0Field.get(adapter);
-        } catch (Throwable t) {
-            return null;
         }
     }
 
@@ -171,47 +179,72 @@ public class Main {
         return null;
     }
 
-    public static void load() {
+    public static synchronized void load() {
+        if (loaded) {
+            Log.d(TAG, "DEX module already loaded v" + VERSION);
+            return;
+        }
+        loaded = true;
         Log.d(TAG, "DEX module loaded v" + VERSION);
         try {
+            lastKnownProxyEnabled = SharedConfig.isProxyEnabled();
+        } catch (Throwable ignored) {}
+        try {
             Method m = ConnectionsManager.class.getMethod("setProxySettings", boolean.class, ProxySettings.class);
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
+            XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 public void beforeHookedMethod(MethodHookParam param) {
                     try {
-                        if (!autoConnectEnabled) return;
                         boolean enabled = (Boolean) param.args[0];
-                        if (!enabled) return;
-
-                        boolean wasEnabled = false;
-                        try {
-                            wasEnabled = SharedConfig.isProxyEnabled();
-                        } catch (Throwable ignored) {}
-
-                        // If proxy was already enabled, user is manually switching proxies -> do not override
-                        if (wasEnabled) {
+                        if (!enabled) {
+                            lastKnownProxyEnabled = false;
                             return;
                         }
+                        if (!autoConnectEnabled || internalApplyingProxy) {
+                            lastKnownProxyEnabled = true;
+                            return;
+                        }
+
+                        boolean wasEnabled = lastKnownProxyEnabled;
+                        lastKnownProxyEnabled = true;
 
                         ProxySettings settings = (ProxySettings) param.args[1];
 
                         // Only auto-connect if no proxy was chosen or settings are invalid
-                        boolean needsWorking = false;
-                        if (settings == null || !settings.isValid()) {
-                            needsWorking = true;
-                        }
+                        boolean needsWorking = (settings == null || !settings.isValid());
 
                         if (needsWorking) {
-                            ProxySettings working = findFirstAliveProxy(1500);
-                            if (working != null) {
-                                param.args[1] = working;
-                                applyProxySettings(working);
-                            } else if (onAutoConnectFallback != null) {
-                                onAutoConnectFallback.run();
+                            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                                sBgPool.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            final ProxySettings working = findFirstAliveProxy(1500);
+                                            if (working != null) {
+                                                AndroidUtilities.runOnUIThread(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        applyProxySettings(working, true);
+                                                    }
+                                                });
+                                            } else if (onAutoConnectFallback != null) {
+                                                onAutoConnectFallback.run();
+                                            }
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            } else {
+                                ProxySettings working = findFirstAliveProxy(1500);
+                                if (working != null) {
+                                    param.args[1] = working;
+                                    applyProxySettings(working, false);
+                                } else if (onAutoConnectFallback != null) {
+                                    onAutoConnectFallback.run();
+                                }
                             }
-                        } else {
-                            // If proxy was toggled ON with an existing proxy, monitor if it fails to connect
-                            new Thread(new Runnable() {
+                        } else if (!wasEnabled) {
+                            // Proxy was just toggled ON: monitor if selected proxy fails to connect
+                            sBgPool.execute(new Runnable() {
                                 @Override
                                 public void run() {
                                     try {
@@ -221,22 +254,23 @@ public class Main {
                                         int state = ConnectionsManager.getInstance(account).getConnectionState();
                                         if (state == ConnectionsManager.ConnectionStateConnectingToProxy ||
                                             state == ConnectionsManager.ConnectionStateConnecting) {
-                                            ProxySettings working = findFirstAliveProxy(1500);
+                                            ProxySettings working = findFirstAliveProxy(2200);
                                             if (working != null) {
-                                                applyProxySettings(working);
+                                                applyProxySettings(working, true);
                                             } else if (onAutoConnectFallback != null) {
                                                 onAutoConnectFallback.run();
                                             }
                                         }
                                     } catch (Throwable ignored) {}
                                 }
-                            }).start();
+                            });
                         }
                     } catch (Throwable t) {
                         Log.e(TAG, "setProxySettings hook error", t);
                     }
                 }
             });
+            if (u != null) sHooks.add(u);
         } catch (Throwable t) {
             Log.e(TAG, "hook setProxySettings failed", t);
         }
@@ -248,7 +282,7 @@ public class Main {
         try {
             Method m = LaunchActivity.class.getDeclaredMethod("onActivityResult", int.class, int.class, Intent.class);
             m.setAccessible(true);
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
+            XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 public void beforeHookedMethod(MethodHookParam param) {
                     try {
@@ -258,30 +292,44 @@ public class Main {
                             Intent data = (Intent) param.args[2];
                             Activity act = (Activity) param.thisObject;
                             if (resCode == Activity.RESULT_OK && data != null && data.getData() != null && act != null) {
-                                Uri uri = data.getData();
-                                InputStream is = null;
-                                try {
-                                    is = act.getContentResolver().openInputStream(uri);
-                                    if (is != null) {
-                                        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
-                                        StringBuilder sb = new StringBuilder();
-                                        String line;
-                                        while ((line = br.readLine()) != null) {
-                                            sb.append(line).append("\n");
-                                        }
-                                        br.close();
-                                        lastPickedFileContent = sb.toString();
-                                        if (onFilePickedCallback != null) {
-                                            onFilePickedCallback.run();
+                                final Uri uri = data.getData();
+                                final Context appCtx = act.getApplicationContext() != null ? act.getApplicationContext() : act;
+                                final Runnable cb = onFilePickedCallback;
+                                sBgPool.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        InputStream is = null;
+                                        try {
+                                            is = appCtx.getContentResolver().openInputStream(uri);
+                                            if (is != null) {
+                                                BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+                                                StringBuilder sb = new StringBuilder();
+                                                String line;
+                                                while ((line = br.readLine()) != null) {
+                                                    sb.append(line).append("\n");
+                                                }
+                                                br.close();
+                                                lastPickedFileContent = sb.toString();
+                                                if (cb != null) {
+                                                    AndroidUtilities.runOnUIThread(new Runnable() {
+                                                        @Override
+                                                        public void run() {
+                                                            try {
+                                                                cb.run();
+                                                            } catch (Throwable ignored) {}
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        } catch (Throwable t) {
+                                            Log.e(TAG, "read picked file error", t);
+                                        } finally {
+                                            if (is != null) {
+                                                try { is.close(); } catch (Throwable ignored) {}
+                                            }
                                         }
                                     }
-                                } catch (Throwable t) {
-                                    Log.e(TAG, "read picked file error", t);
-                                } finally {
-                                    if (is != null) {
-                                        try { is.close(); } catch (Throwable ignored) {}
-                                    }
-                                }
+                                });
                             }
                             param.setResult(null);
                         }
@@ -290,6 +338,7 @@ public class Main {
                     }
                 }
             });
+            if (u != null) sHooks.add(u);
         } catch (Throwable t) {
             Log.e(TAG, "hookLaunchActivityResult failed", t);
         }
@@ -335,406 +384,6 @@ public class Main {
         return lastPickedFileContent != null ? lastPickedFileContent : "";
     }
 
-    private static void hookProxyListActivity() {
-        try {
-            final Class<?> plaClass = Class.forName("org.telegram.ui.ProxyListActivity");
-            Method createViewMethod = plaClass.getMethod("createView", Context.class);
-            XposedBridge.hookMethod(createViewMethod, new XC_MethodHook() {
-                @Override
-                public void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        final BaseFragment fragment = (BaseFragment) param.thisObject;
-                        if (fragment == null) return;
-                        boolean menuAdded = false;
-                        try {
-                            Field sabField = BaseFragment.class.getDeclaredField("simpleActionBar");
-                            sabField.setAccessible(true);
-                            Object sab = sabField.get(fragment);
-                            if (sab != null) {
-                                Method createMenuM = sab.getClass().getMethod("createMenu");
-                                Object sMenu = createMenuM.invoke(sab);
-                                if (sMenu != null) {
-                                    Method getItemM = sMenu.getClass().getMethod("getItem", int.class);
-                                    Object existing = getItemM.invoke(sMenu, 8899);
-                                    View itemView = null;
-                                    if (existing == null) {
-                                        int iconRes = getDrawableRes("msg_settings");
-                                        Method addItemM = sMenu.getClass().getMethod("addItem", int.class, int.class);
-                                        itemView = (View) addItemM.invoke(sMenu, 8899, iconRes);
-                                    } else if (existing instanceof View) {
-                                        itemView = (View) existing;
-                                    }
-                                    if (itemView != null) {
-                                        itemView.setContentDescription(getSettingsButtonTitle());
-                                        itemView.setOnClickListener(new View.OnClickListener() {
-                                            @Override
-                                            public void onClick(View v) {
-                                                openProxyManagerSettings(fragment);
-                                            }
-                                        });
-                                        menuAdded = true;
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-
-                        if (!menuAdded) {
-                            ActionBar actionBar = fragment.getActionBar();
-                            if (actionBar != null) {
-                                ActionBarMenu menu = actionBar.createMenu();
-                                if (menu != null) {
-                                    ActionBarMenuItem existing = menu.getItem(8899);
-                                    if (existing == null) {
-                                        int iconRes = getDrawableRes("msg_settings");
-                                        ActionBarMenuItem item = menu.addItem(8899, iconRes);
-                                        if (item != null) {
-                                            item.setContentDescription(getSettingsButtonTitle());
-                                            item.setOnClickListener(new View.OnClickListener() {
-                                                @Override
-                                                public void onClick(View v) {
-                                                    openProxyManagerSettings(fragment);
-                                                }
-                                            });
-                                        }
-                                    } else {
-                                        existing.setOnClickListener(new View.OnClickListener() {
-                                            @Override
-                                            public void onClick(View v) {
-                                                openProxyManagerSettings(fragment);
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        try {
-                            Field lvField = plaClass.getDeclaredField("listView");
-                            lvField.setAccessible(true);
-                            RecyclerListView lv = (RecyclerListView) lvField.get(fragment);
-                            if (lv != null && (lv.getTag() == null || !"pm_hooked".equals(lv.getTag()))) {
-                                lv.setTag("pm_hooked");
-                                final RecyclerListView.OnItemClickListener orig = lv.getOnItemClickListener();
-                                lv.setOnItemClickListener(new RecyclerListView.OnItemClickListener() {
-                                    @Override
-                                    public void onItemClick(View view, int position) {
-                                        try {
-                                            int ins = getConnectionsHeaderRow(fragment);
-                                            int rc = getRowCount(fragment);
-                                            if (ins >= 0) {
-                                                if (position == ins + 1) {
-                                                    openProxyManagerSettings(fragment);
-                                                    return;
-                                                } else if (position == ins + 2) {
-                                                    triggerQuickSearchProxy(fragment);
-                                                    return;
-                                                } else if (position == ins || position == ins + 3) {
-                                                    return;
-                                                } else if (position >= ins + 4) {
-                                                    if (orig != null) {
-                                                        orig.onItemClick(view, position - 4);
-                                                    }
-                                                    return;
-                                                }
-                                            } else {
-                                                if (position == rc) {
-                                                    openProxyManagerSettings(fragment);
-                                                    return;
-                                                } else if (position == rc + 1) {
-                                                    triggerQuickSearchProxy(fragment);
-                                                    return;
-                                                }
-                                            }
-                                        } catch (Throwable ignored) {}
-                                        if (orig != null) {
-                                            orig.onItemClick(view, position);
-                                        }
-                                    }
-                                });
-                                try {
-                                    Field longF = RecyclerListView.class.getDeclaredField("onItemLongClickListener");
-                                    longF.setAccessible(true);
-                                    final RecyclerListView.OnItemLongClickListener origLong = (RecyclerListView.OnItemLongClickListener) longF.get(lv);
-                                    if (origLong != null) {
-                                        lv.setOnItemLongClickListener(new RecyclerListView.OnItemLongClickListener() {
-                                            @Override
-                                            public boolean onItemClick(View view, int position) {
-                                                try {
-                                                    int ins = getConnectionsHeaderRow(fragment);
-                                                    if (ins >= 0) {
-                                                        if (position >= ins && position < ins + 4) {
-                                                            return false;
-                                                        }
-                                                        if (position >= ins + 4) {
-                                                            return origLong.onItemClick(view, position - 4);
-                                                        }
-                                                    }
-                                                } catch (Throwable ignored) {}
-                                                return origLong.onItemClick(view, position);
-                                            }
-                                        });
-                                    }
-                                } catch (Throwable ignored) {}
-                            }
-                        } catch (Throwable ignored) {}
-                    } catch (Throwable t) {
-                        Log.e(TAG, "hook createView error", t);
-                    }
-                }
-            });
-
-            Class<?> adapterClass = Class.forName("org.telegram.ui.ProxyListActivity$ListAdapter");
-            Method getItemCountMethod = adapterClass.getMethod("getItemCount");
-            XposedBridge.hookMethod(getItemCountMethod, new XC_MethodHook() {
-                @Override
-                public void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Object pla = getPlaFromAdapter(param.thisObject);
-                        int ins = getConnectionsHeaderRow(pla);
-                        int count = (Integer) param.getResult();
-                        param.setResult(count + (ins >= 0 ? 4 : 2));
-                    } catch (Throwable ignored) {}
-                }
-            });
-
-            try {
-                Method getItemIdMethod = adapterClass.getMethod("getItemId", int.class);
-                XposedBridge.hookMethod(getItemIdMethod, new XC_MethodHook() {
-                    @Override
-                    public void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            Object pla = getPlaFromAdapter(param.thisObject);
-                            int ins = getConnectionsHeaderRow(pla);
-                            int pos = (Integer) param.args[0];
-                            if (ins >= 0) {
-                                if (pos == ins) { param.setResult(-1001L); return; }
-                                if (pos == ins + 1) { param.setResult(-1002L); return; }
-                                if (pos == ins + 2) { param.setResult(-1003L); return; }
-                                if (pos == ins + 3) { param.setResult(-1004L); return; }
-                                if (pos >= ins + 4) {
-                                    param.args[0] = pos - 4;
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                });
-            } catch (Throwable ignored) {}
-
-            Method getItemViewTypeMethod = adapterClass.getMethod("getItemViewType", int.class);
-            XposedBridge.hookMethod(getItemViewTypeMethod, new XC_MethodHook() {
-                @Override
-                public void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        Object adapter = param.thisObject;
-                        Object pla = getPlaFromAdapter(adapter);
-                        int ins = getConnectionsHeaderRow(pla);
-                        int rc = getRowCount(pla);
-                        int pos = (Integer) param.args[0];
-                        if (ins >= 0) {
-                            if (pos == ins) {
-                                param.setResult(2); // VIEW_TYPE_HEADER
-                            } else if (pos == ins + 1 || pos == ins + 2) {
-                                param.setResult(1); // VIEW_TYPE_TEXT_SETTING
-                            } else if (pos == ins + 3) {
-                                param.setResult(0); // VIEW_TYPE_SHADOW
-                            } else if (pos >= ins + 4) {
-                                param.args[0] = pos - 4;
-                            }
-                        } else {
-                            if (pos == rc || pos == rc + 1) {
-                                param.setResult(1);
-                            }
-                        }
-                    } catch (Throwable ignored) {}
-                }
-            });
-
-            Method isEnabledMethod = null;
-            for (Method m : adapterClass.getDeclaredMethods()) {
-                if ("isEnabled".equals(m.getName()) && m.getParameterTypes().length == 1) {
-                    isEnabledMethod = m;
-                    break;
-                }
-            }
-            if (isEnabledMethod != null) {
-                XposedBridge.hookMethod(isEnabledMethod, new XC_MethodHook() {
-                    @Override
-                    public void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            RecyclerView.ViewHolder vh = (RecyclerView.ViewHolder) param.args[0];
-                            if (vh != null) {
-                                int pos = vh.getAdapterPosition();
-                                Object adapter = param.thisObject;
-                                Object pla = getPlaFromAdapter(adapter);
-                                int ins = getConnectionsHeaderRow(pla);
-                                int rc = getRowCount(pla);
-                                if (ins >= 0) {
-                                    if (pos == ins + 1 || pos == ins + 2) {
-                                        param.setResult(true);
-                                    } else if (pos == ins || pos == ins + 3) {
-                                        param.setResult(false);
-                                    } else if (pos >= ins + 4 && vh.itemView != null) {
-                                        String cls = vh.itemView.getClass().getSimpleName();
-                                        if (cls.contains("Proxy") || cls.contains("TextSettings") || cls.contains("TextCheck")) {
-                                            param.setResult(true);
-                                        }
-                                    }
-                                } else {
-                                    if (pos == rc || pos == rc + 1) {
-                                        param.setResult(true);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                });
-            }
-
-            Method onBindViewHolderMethod = null;
-            Method onBindViewHolderPayloadMethod = null;
-            for (Method m : adapterClass.getDeclaredMethods()) {
-                if ("onBindViewHolder".equals(m.getName())) {
-                    if (m.getParameterTypes().length == 2) {
-                        onBindViewHolderMethod = m;
-                    } else if (m.getParameterTypes().length == 3) {
-                        onBindViewHolderPayloadMethod = m;
-                    }
-                }
-            }
-            if (onBindViewHolderPayloadMethod != null) {
-                XposedBridge.hookMethod(onBindViewHolderPayloadMethod, new XC_MethodHook() {
-                    @Override
-                    public void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            java.util.List<?> payloads = (java.util.List<?>) param.args[2];
-                            if (payloads != null && !payloads.isEmpty()) {
-                                int pos = (Integer) param.args[1];
-                                Object pla = getPlaFromAdapter(param.thisObject);
-                                int ins = getConnectionsHeaderRow(pla);
-                                if (ins >= 0) {
-                                    if (pos >= ins && pos < ins + 4) {
-                                        param.setResult(null);
-                                        return;
-                                    } else if (pos >= ins + 4) {
-                                        param.args[1] = pos - 4;
-                                    }
-                                }
-                            }
-                        } catch (Throwable t) {
-                            Log.e(TAG, "onBindViewHolder(3) before error", t);
-                        }
-                    }
-                });
-            }
-            final ThreadLocal<Integer> lastBindPos = new ThreadLocal<Integer>();
-            if (onBindViewHolderMethod != null) {
-                XposedBridge.hookMethod(onBindViewHolderMethod, new XC_MethodHook() {
-                    @Override
-                    public void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            int pos = (Integer) param.args[1];
-                            lastBindPos.set(pos);
-                            Object adapter = param.thisObject;
-                            Object pla = getPlaFromAdapter(adapter);
-                            int ins = getConnectionsHeaderRow(pla);
-                            int addRow = getProxyAddRow(pla);
-                            int shRow = getShadowRow(pla);
-                            int rc = getRowCount(pla);
-                            if (ins >= 0) {
-                                if (pos == ins) {
-                                    param.args[1] = ins;
-                                } else if (pos == ins + 1 || pos == ins + 2) {
-                                    param.args[1] = addRow >= 0 ? addRow : ins;
-                                } else if (pos == ins + 3) {
-                                    param.args[1] = shRow >= 0 ? shRow : 1;
-                                } else if (pos >= ins + 4) {
-                                    param.args[1] = pos - 4;
-                                }
-                            } else {
-                                if (pos >= rc) {
-                                    param.args[1] = Math.max(0, rc - 1);
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-
-                    @Override
-                    public void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            Integer extra = lastBindPos.get();
-                            lastBindPos.remove();
-                            int pos = extra != null ? extra : (Integer) param.args[1];
-                            Object adapter = param.thisObject;
-                            final BaseFragment pla = (BaseFragment) getPlaFromAdapter(adapter);
-                            int ins = getConnectionsHeaderRow(pla);
-                            int rc = getRowCount(pla);
-
-                            RecyclerView.ViewHolder vh = (RecyclerView.ViewHolder) param.args[0];
-                            if (vh == null) return;
-
-                            if (ins >= 0 && pos == ins && vh.itemView instanceof HeaderCell) {
-                                HeaderCell hc = (HeaderCell) vh.itemView;
-                                hc.setText("Proxy Manager");
-                                try { hc.setText2(null); } catch (Throwable ignored) {}
-                            } else if (vh.itemView instanceof TextSettingsCell) {
-                                TextSettingsCell cell = (TextSettingsCell) vh.itemView;
-                                if (ins >= 0) {
-                                    if (pos == ins + 1) {
-                                        cell.setText(getSettingsButtonTitle(), true);
-                                        cell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
-                                        cell.setOnClickListener(new View.OnClickListener() {
-                                            @Override
-                                            public void onClick(View v) {
-                                                openProxyManagerSettings(pla);
-                                            }
-                                        });
-                                    } else if (pos == ins + 2) {
-                                        cell.setText(getQuickSearchButtonTitle(), false);
-                                        cell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
-                                        cell.setOnClickListener(new View.OnClickListener() {
-                                            @Override
-                                            public void onClick(View v) {
-                                                triggerQuickSearchProxy(pla);
-                                            }
-                                        });
-                                    } else {
-                                        cell.setOnClickListener(null);
-                                        cell.setClickable(false);
-                                    }
-                                } else {
-                                    if (pos == rc) {
-                                        cell.setText(getSettingsButtonTitle(), true);
-                                        cell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
-                                        cell.setOnClickListener(new View.OnClickListener() {
-                                            @Override
-                                            public void onClick(View v) {
-                                                openProxyManagerSettings(pla);
-                                            }
-                                        });
-                                    } else if (pos == rc + 1) {
-                                        cell.setText(getQuickSearchButtonTitle(), false);
-                                        cell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4));
-                                        cell.setOnClickListener(new View.OnClickListener() {
-                                            @Override
-                                            public void onClick(View v) {
-                                                triggerQuickSearchProxy(pla);
-                                            }
-                                        });
-                                    } else {
-                                        cell.setOnClickListener(null);
-                                        cell.setClickable(false);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                });
-            }
-        } catch (Throwable t) {
-            Log.e(TAG, "hookProxyListActivity failed", t);
-        }
-    }
-
     public static void openProxyManagerSettings(BaseFragment fragment) {
         try {
             Class<?> controllerCls = Class.forName("com.exteragram.messenger.plugins.PluginsController");
@@ -768,47 +417,17 @@ public class Main {
         }
     }
 
-    private static String getSettingsButtonTitle() {
-        try {
-            LocaleController lc = LocaleController.getInstance();
-            Locale loc = lc != null ? lc.getCurrentLocale() : null;
-            if (loc != null) {
-                String lang = loc.getLanguage();
-                if (lang != null && (lang.toLowerCase().startsWith("ru") || lang.toLowerCase().startsWith("uk") || lang.toLowerCase().startsWith("be"))) {
-                    return "Настройки Proxy Manager";
-                }
-            }
-        } catch (Throwable ignored) {}
-        return "Proxy Manager Settings";
-    }
-
-    private static String getQuickSearchButtonTitle() {
-        try {
-            LocaleController lc = LocaleController.getInstance();
-            Locale loc = lc != null ? lc.getCurrentLocale() : null;
-            if (loc != null) {
-                String lang = loc.getLanguage();
-                if (lang != null && (lang.toLowerCase().startsWith("ru") || lang.toLowerCase().startsWith("uk") || lang.toLowerCase().startsWith("be"))) {
-                    return "Быстрый поиск прокси";
-                }
-            }
-        } catch (Throwable ignored) {}
-        return "Quick Proxy Search";
-    }
-
-    private static int getDrawableRes(String name) {
-        try {
-            Class<?> rDraw = Class.forName("org.telegram.messenger.R$drawable");
-            Field f = rDraw.getField(name);
-            return f.getInt(null);
-        } catch (Throwable t) {
-            return 0;
+    public static synchronized void unload() {
+        for (XC_MethodHook.Unhook u : sHooks) {
+            try {
+                if (u != null) u.unhook();
+            } catch (Throwable ignored) {}
         }
-    }
-
-    public static void unload() {
+        sHooks.clear();
         onQuickSearchProxy = null;
         onAutoConnectFallback = null;
+        onFilePickedCallback = null;
+        loaded = false;
         Log.d(TAG, "DEX module unloaded");
     }
 
@@ -827,14 +446,17 @@ public class Main {
 
             // Check if PhotoViewer is currently open
             try {
-                Class<?> pvClass = Class.forName("org.telegram.ui.PhotoViewer");
-                Method getInstanceM = pvClass.getMethod("getInstance");
-                Object pv = getInstanceM.invoke(null);
-                if (pv != null) {
-                    Method isVisibleM = pvClass.getMethod("isVisible");
-                    if ((Boolean) isVisibleM.invoke(pv)) {
-                        Method getCurMsgM = pvClass.getMethod("getCurrentMessageObject");
-                        Object msg = getCurMsgM.invoke(pv);
+                if (!sPhotoViewerInit) {
+                    sPhotoViewerInit = true;
+                    Class<?> pvClass = Class.forName("org.telegram.ui.PhotoViewer");
+                    sPvGetInstanceM = pvClass.getMethod("getInstance");
+                    sPvIsVisibleM = pvClass.getMethod("isVisible");
+                    sPvGetCurMsgM = pvClass.getMethod("getCurrentMessageObject");
+                }
+                if (sPvGetInstanceM != null && sPvIsVisibleM != null && sPvGetCurMsgM != null) {
+                    Object pv = sPvGetInstanceM.invoke(null);
+                    if (pv != null && Boolean.TRUE.equals(sPvIsVisibleM.invoke(pv))) {
+                        Object msg = sPvGetCurMsgM.invoke(pv);
                         if (msg instanceof MessageObject) {
                             return ((MessageObject) msg).getDialogId();
                         }
@@ -844,7 +466,11 @@ public class Main {
 
             BaseFragment f = la.getActionBarLayout() != null ? la.getActionBarLayout().getLastFragment() : null;
             if (f != null && "ChatActivity".equals(f.getClass().getSimpleName())) {
-                Method m = f.getClass().getMethod("getDialogId");
+                Method m = sChatGetDialogIdM;
+                if (m == null || !m.getDeclaringClass().isInstance(f)) {
+                    m = f.getClass().getMethod("getDialogId");
+                    sChatGetDialogIdM = m;
+                }
                 return (Long) m.invoke(f);
             }
         } catch (Throwable ignored) {}
@@ -970,57 +596,58 @@ public class Main {
             FileLoader fl = FileLoader.getInstance(account);
             long openDialogId = getOpenChatDialogId();
 
+            if (!sFileLoaderInit) {
+                sFileLoaderInit = true;
+                try {
+                    Field f = FileLoader.class.getDeclaredField("loadOperationPaths");
+                    f.setAccessible(true);
+                    sFlLoadOpPathsF = f;
+                } catch (Throwable ignored) {}
+                try {
+                    Field f = FileLoader.class.getDeclaredField("uploadOperationPaths");
+                    f.setAccessible(true);
+                    sFlUploadOpPathsF = f;
+                } catch (Throwable ignored) {}
+                try {
+                    Field f = FileLoader.class.getDeclaredField("uploadOperationPathsEnc");
+                    f.setAccessible(true);
+                    sFlUploadOpPathsEncF = f;
+                } catch (Throwable ignored) {}
+            }
+
             long sum = 0;
             int activeCount = 0;
 
             // 1. Check incoming downloads (in open chat / channel)
-            if (openDialogId != 0) {
+            if (openDialogId != 0 && sFlLoadOpPathsF != null) {
                 try {
-                    Field f = FileLoader.class.getDeclaredField("loadOperationPaths");
-                    f.setAccessible(true);
-                    ConcurrentHashMap<?, ?> map = (ConcurrentHashMap<?, ?>) f.get(fl);
+                    ConcurrentHashMap<?, ?> map = (ConcurrentHashMap<?, ?>) sFlLoadOpPathsF.get(fl);
                     if (map != null && !map.isEmpty()) {
-                        Field stateF = null;
-                        Field pausedF = null;
-                        Field bytesF = null;
-                        Field parentF = null;
-
                         for (Object op : map.values()) {
                             if (op == null) continue;
-                            Class<?> opClass = op.getClass();
-
-                            if (stateF == null) {
-                                try {
-                                    stateF = opClass.getDeclaredField("state");
-                                    stateF.setAccessible(true);
-                                } catch (Throwable ignored) {}
+                            if (!sLoadOpInit) {
+                                sLoadOpInit = true;
+                                Class<?> opClass = op.getClass();
+                                try { Field f = opClass.getDeclaredField("state"); f.setAccessible(true); sLoadOpStateF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("paused"); f.setAccessible(true); sLoadOpPausedF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("parentObject"); f.setAccessible(true); sLoadOpParentF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("downloadedBytes"); f.setAccessible(true); sLoadOpBytesF = f; } catch (Throwable ignored) {}
                             }
-                            if (stateF != null) {
-                                int state = stateF.getInt(op);
+
+                            if (sLoadOpStateF != null) {
+                                int state = sLoadOpStateF.getInt(op);
                                 // 1 is stateDownloading
                                 if (state != 1) {
                                     continue;
                                 }
                             }
 
-                            if (pausedF == null) {
-                                try {
-                                    pausedF = opClass.getDeclaredField("paused");
-                                    pausedF.setAccessible(true);
-                                } catch (Throwable ignored) {}
-                            }
-                            if (pausedF != null && pausedF.getBoolean(op)) {
+                            if (sLoadOpPausedF != null && sLoadOpPausedF.getBoolean(op)) {
                                 continue;
                             }
 
-                            if (parentF == null) {
-                                try {
-                                    parentF = opClass.getDeclaredField("parentObject");
-                                    parentF.setAccessible(true);
-                                } catch (Throwable ignored) {}
-                            }
-                            if (parentF != null) {
-                                Object parent = parentF.get(op);
+                            if (sLoadOpParentF != null) {
+                                Object parent = sLoadOpParentF.get(op);
                                 if (parent != null) {
                                     long opDialogId = 0;
                                     if (parent instanceof MessageObject) {
@@ -1038,12 +665,10 @@ public class Main {
                                 }
                             }
 
-                            if (bytesF == null) {
-                                bytesF = opClass.getDeclaredField("downloadedBytes");
-                                bytesF.setAccessible(true);
+                            if (sLoadOpBytesF != null) {
+                                sum += sLoadOpBytesF.getLong(op);
+                                activeCount++;
                             }
-                            sum += bytesF.getLong(op);
-                            activeCount++;
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -1051,60 +676,36 @@ public class Main {
 
             // 2. Check outgoing uploads (media uploading to be sent: photos, videos, files, voice notes)
             try {
-                String[] uploadFieldNames = new String[]{"uploadOperationPaths", "uploadOperationPathsEnc"};
-                Field upStartedF = null;
-                Field upStateF = null;
-                Field upBytesF = null;
-                Field upTotalF = null;
-
-                for (String fieldName : uploadFieldNames) {
+                Field[] uploadFields = new Field[]{sFlUploadOpPathsF, sFlUploadOpPathsEncF};
+                for (Field f : uploadFields) {
+                    if (f == null) continue;
                     try {
-                        Field f = FileLoader.class.getDeclaredField(fieldName);
-                        f.setAccessible(true);
                         ConcurrentHashMap<?, ?> map = (ConcurrentHashMap<?, ?>) f.get(fl);
                         if (map == null || map.isEmpty()) continue;
 
                         for (Object op : map.values()) {
                             if (op == null) continue;
-                            Class<?> opClass = op.getClass();
-
-                            if (upStartedF == null) {
-                                try {
-                                    upStartedF = opClass.getDeclaredField("started");
-                                    upStartedF.setAccessible(true);
-                                } catch (Throwable ignored) {}
+                            if (!sUploadOpInit) {
+                                sUploadOpInit = true;
+                                Class<?> opClass = op.getClass();
+                                try { Field uf = opClass.getDeclaredField("started"); uf.setAccessible(true); sUploadOpStartedF = uf; } catch (Throwable ignored) {}
+                                try { Field uf = opClass.getDeclaredField("state"); uf.setAccessible(true); sUploadOpStateF = uf; } catch (Throwable ignored) {}
+                                try { Field uf = opClass.getDeclaredField("totalFileSize"); uf.setAccessible(true); sUploadOpTotalF = uf; } catch (Throwable ignored) {}
+                                try { Field uf = opClass.getDeclaredField("uploadedBytesCount"); uf.setAccessible(true); sUploadOpBytesF = uf; } catch (Throwable ignored) {}
                             }
-                            if (upStartedF != null && !upStartedF.getBoolean(op)) {
+
+                            if (sUploadOpStartedF != null && !sUploadOpStartedF.getBoolean(op)) {
                                 continue;
                             }
 
-                            if (upStateF == null) {
-                                try {
-                                    upStateF = opClass.getDeclaredField("state");
-                                    upStateF.setAccessible(true);
-                                } catch (Throwable ignored) {}
-                            }
-                            if (upStateF != null) {
-                                int state = upStateF.getInt(op);
+                            if (sUploadOpStateF != null) {
+                                int state = sUploadOpStateF.getInt(op);
                                 // state 1 is active upload; state 2 is canceled
                                 if (state != 1) continue;
                             }
 
-                            if (upTotalF == null) {
-                                try {
-                                    upTotalF = opClass.getDeclaredField("totalFileSize");
-                                    upTotalF.setAccessible(true);
-                                } catch (Throwable ignored) {}
-                            }
-                            long total = (upTotalF != null) ? upTotalF.getLong(op) : 0;
-
-                            if (upBytesF == null) {
-                                try {
-                                    upBytesF = opClass.getDeclaredField("uploadedBytesCount");
-                                    upBytesF.setAccessible(true);
-                                } catch (Throwable ignored) {}
-                            }
-                            long uploaded = (upBytesF != null) ? upBytesF.getLong(op) : 0;
+                            long total = (sUploadOpTotalF != null) ? sUploadOpTotalF.getLong(op) : 0;
+                            long uploaded = (sUploadOpBytesF != null) ? sUploadOpBytesF.getLong(op) : 0;
 
                             if (total > 0 && uploaded >= total) {
                                 continue; // upload already finished
@@ -1140,6 +741,8 @@ public class Main {
             Field settingsF = piClass.getField("settings");
             Field availF = piClass.getField("available");
             Field availTimeF = piClass.getField("availableCheckTime");
+            Field pingF = null;
+            try { pingF = piClass.getField("ping"); } catch (Throwable ignored) {}
 
             Method curM = ProxyController.class.getMethod("getCurrentProxy");
             Object curPi = null;
@@ -1208,97 +811,115 @@ public class Main {
 
             if (candidates.isEmpty()) return false;
 
-            int chosenIndex = -1;
+            // Rank candidates according to strategy, then verify liveness off UI thread
+            ArrayList<Integer> rankedIndices = new ArrayList<Integer>(candidates);
             if (strategy == 1) { // Random / Weighted random
+                java.util.Collections.shuffle(rankedIndices);
                 if (smartScores != null && smartScores.length() > 0) {
-                    double totalWeight = 0.0;
-                    double[] weights = new double[candidates.size()];
-                    for (int i = 0; i < candidates.size(); i++) {
-                        int idx = candidates.get(i);
-                        Object pi = list.get(idx);
-                        double sc = 1.0;
-                        try {
-                            ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                            if (ps != null) {
-                                String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
-                                String k2 = ps.getAddress().toLowerCase();
-                                sc = smartScores.optDouble(k1, smartScores.optDouble(k2, 1.0));
-                            }
-                        } catch (Throwable ignored) {}
-                        if (sc <= 0.05) sc = 0.05;
-                        weights[i] = sc;
-                        totalWeight += sc;
-                    }
-                    if (totalWeight > 0.0) {
-                        double r = Math.random() * totalWeight;
-                        double acc = 0.0;
-                        for (int i = 0; i < candidates.size(); i++) {
-                            acc += weights[i];
-                            if (r <= acc) {
-                                chosenIndex = candidates.get(i);
-                                break;
-                            }
+                    final JSONObject scoresRef = smartScores;
+                    Collections.sort(rankedIndices, new Comparator<Integer>() {
+                        @Override
+                        public int compare(Integer iA, Integer iB) {
+                            double scA = 1.0, scB = 1.0;
+                            try {
+                                ProxySettings pA = (ProxySettings) settingsF.get(list.get(iA));
+                                if (pA != null) {
+                                    scA = scoresRef.optDouble((pA.getAddress() + ":" + pA.getPort()).toLowerCase(),
+                                            scoresRef.optDouble(pA.getAddress().toLowerCase(), 1.0));
+                                }
+                            } catch (Throwable ignored) {}
+                            try {
+                                ProxySettings pB = (ProxySettings) settingsF.get(list.get(iB));
+                                if (pB != null) {
+                                    scB = scoresRef.optDouble((pB.getAddress() + ":" + pB.getPort()).toLowerCase(),
+                                            scoresRef.optDouble(pB.getAddress().toLowerCase(), 1.0));
+                                }
+                            } catch (Throwable ignored) {}
+                            return Double.compare(scB, scA);
                         }
-                    }
-                }
-                if (chosenIndex == -1) {
-                    int r = (int) (Math.random() * candidates.size());
-                    chosenIndex = candidates.get(r);
+                    });
                 }
             } else if (strategy == 0) { // Lowest ping weighted by smart score
-                double bestEffPing = Double.MAX_VALUE;
-                for (int idx : candidates) {
-                    Object pi = list.get(idx);
-                    try {
-                        long avTime = availTimeF.getLong(pi);
-                        double basePing = (avTime > 0) ? (double) avTime : 400.0;
-                        double sc = 1.0;
-                        if (smartScores != null && smartScores.length() > 0) {
-                            ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                            if (ps != null) {
-                                String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
-                                String k2 = ps.getAddress().toLowerCase();
-                                sc = smartScores.optDouble(k1, smartScores.optDouble(k2, 1.0));
+                final JSONObject scoresRef = smartScores;
+                final Field fPing = pingF;
+                Collections.sort(rankedIndices, new Comparator<Integer>() {
+                    @Override
+                    public int compare(Integer iA, Integer iB) {
+                        double eA = Double.MAX_VALUE, eB = Double.MAX_VALUE;
+                        try {
+                            Object piA = list.get(iA);
+                            long rp = (fPing != null) ? fPing.getLong(piA) : 0L;
+                            double bp = (rp > 0) ? (double) rp : 400.0;
+                            double sc = 1.0;
+                            if (scoresRef != null && scoresRef.length() > 0) {
+                                ProxySettings ps = (ProxySettings) settingsF.get(piA);
+                                if (ps != null) {
+                                    sc = scoresRef.optDouble((ps.getAddress() + ":" + ps.getPort()).toLowerCase(),
+                                            scoresRef.optDouble(ps.getAddress().toLowerCase(), 1.0));
+                                }
                             }
-                        }
-                        if (sc <= 0.05) sc = 0.05;
-                        double effPing = basePing / sc;
-                        if (effPing < bestEffPing) {
-                            bestEffPing = effPing;
+                            if (sc <= 0.05) sc = 0.05;
+                            eA = bp / sc;
+                        } catch (Throwable ignored) {}
+                        try {
+                            Object piB = list.get(iB);
+                            long rp = (fPing != null) ? fPing.getLong(piB) : 0L;
+                            double bp = (rp > 0) ? (double) rp : 400.0;
+                            double sc = 1.0;
+                            if (scoresRef != null && scoresRef.length() > 0) {
+                                ProxySettings ps = (ProxySettings) settingsF.get(piB);
+                                if (ps != null) {
+                                    sc = scoresRef.optDouble((ps.getAddress() + ":" + ps.getPort()).toLowerCase(),
+                                            scoresRef.optDouble(ps.getAddress().toLowerCase(), 1.0));
+                                }
+                            }
+                            if (sc <= 0.05) sc = 0.05;
+                            eB = bp / sc;
+                        } catch (Throwable ignored) {}
+                        return Double.compare(eA, eB);
+                    }
+                });
+            }
+
+            int chosenIndex = -1;
+            int verifiedPing = -1;
+            if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+                int toProbe = Math.min(rankedIndices.size(), 10);
+                for (int i = 0; i < toProbe; i++) {
+                    int idx = rankedIndices.get(i);
+                    Object candPi = list.get(idx);
+                    try {
+                        ProxySettings cps = (ProxySettings) settingsF.get(candPi);
+                        if (cps == null || !cps.isValid()) continue;
+                        String t = cps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (cps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
+                        int port = cps.getPort() > 0 ? cps.getPort() : 443;
+                        if (pyCheckProxy(t, cps.getAddress(), port, 1800) < 0) continue;
+                        int rp = checkProxyReal(cps, 2500);
+                        if (rp >= 0) {
                             chosenIndex = idx;
+                            verifiedPing = rp;
+                            break;
                         }
                     } catch (Throwable ignored) {}
                 }
-                if (chosenIndex == -1) chosenIndex = candidates.get(0);
-            } else { // Sequential (with smart preference)
-                if (smartScores != null && smartScores.length() > 0) {
-                    for (int idx : candidates) {
-                        try {
-                            Object pi = list.get(idx);
-                            ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                            if (ps != null) {
-                                String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
-                                String k2 = ps.getAddress().toLowerCase();
-                                double sc = smartScores.optDouble(k1, smartScores.optDouble(k2, 1.0));
-                                if (sc >= 0.8) {
-                                    chosenIndex = idx;
-                                    break;
-                                }
-                            }
-                        } catch (Throwable ignored) {}
-                    }
-                }
-                if (chosenIndex == -1) chosenIndex = candidates.get(0);
+            } else {
+                chosenIndex = rankedIndices.get(0);
             }
 
-            Object nextPi = list.get(chosenIndex);
-            Method setCurM = ProxyController.class.getMethod("setCurrentProxy", piClass);
-            setCurM.invoke(pc, nextPi);
-            pc.saveProxyList();
+            if (chosenIndex == -1) return false;
+
+            final Object nextPi = list.get(chosenIndex);
+            if (verifiedPing >= 0) {
+                try {
+                    availF.setBoolean(nextPi, true);
+                    availTimeF.setLong(nextPi, SystemClock.elapsedRealtime());
+                    if (pingF != null) pingF.setLong(nextPi, verifiedPing);
+                } catch (Throwable ignored) {}
+            }
             try {
                 ProxySettings ps = (ProxySettings) settingsF.get(nextPi);
                 if (ps != null) {
-                    applyProxySettings(ps);
+                    applyProxySettings(ps, true);
                 }
             } catch (Throwable ignored) {}
             return true;
@@ -1316,24 +937,108 @@ public class Main {
         return pySwitchToNextProxy(null, 0, null);
     }
 
+    private static void runOnUiSync(final Runnable action, long timeoutMs) {
+        if (action == null) return;
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            action.run();
+            return;
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        AndroidUtilities.runOnUIThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    action.run();
+                } catch (Throwable t) {
+                    Log.e(TAG, "runOnUiSync error", t);
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void postProxySettingsChangedOnUi() {
+        AndroidUtilities.runOnUIThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static boolean isHexString(String s) {
+        if (s == null || s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    private static String normalizeSecretForKey(ProxySettings ps) {
+        if (ps == null) return "";
+        String sec = ps.getSecret();
+        if (sec == null) return "";
+        if (ps.getType() == ProxySettings.Type.WEB || isHexString(sec)) {
+            return sec.toLowerCase(Locale.US);
+        }
+        return sec;
+    }
+
+    private static String buildSettingsDedupKey(ProxySettings ps) {
+        if (ps == null || ps.getAddress() == null) return "";
+        String typeTag = ps.getType() != null ? ps.getType().name() : "MTPROTO";
+        String addr = ps.getAddress().trim().toLowerCase(Locale.US);
+        if (ps.getType() == ProxySettings.Type.WEB) {
+            return typeTag + "|" + addr + "|" + normalizeSecretForKey(ps);
+        }
+        return typeTag + "|" + addr + ":" + ps.getPort() + "|" + normalizeSecretForKey(ps) + "|" + ps.getUser() + ":" + ps.getPassword();
+    }
+
+    private static Object findExistingProxyInfo(ProxyController pc, ProxySettings target) {
+        if (pc == null || target == null) return null;
+        try {
+            ArrayList<?> list = pc.getProxyList();
+            if (list == null || list.isEmpty()) return null;
+            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+            Field settingsF = piClass.getField("settings");
+            String targetKey = buildSettingsDedupKey(target);
+            for (int i = 0; i < list.size(); i++) {
+                Object pi = list.get(i);
+                if (pi == null) continue;
+                ProxySettings eps = (ProxySettings) settingsF.get(pi);
+                if (eps == null) continue;
+                if (target.equals(eps) || (!targetKey.isEmpty() && targetKey.equals(buildSettingsDedupKey(eps)))) {
+                    return pi;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     public static int pyEnforceProxyLimit(final int maxCount, final int policy, final String recentlyAddedJson) {
         if (maxCount <= 0) return 0;
         try {
-            ProxyController pc = ProxyController.getInstance();
-            ArrayList<?> list = pc.getProxyList();
-            if (list == null || list.size() <= maxCount) return 0;
+            final ProxyController pc = ProxyController.getInstance();
+            ArrayList<?> initList = pc.getProxyList();
+            if (initList == null || initList.size() <= maxCount) return 0;
 
-            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-            Field settingsF = piClass.getField("settings");
-            Field availF = piClass.getField("available");
-            Field availTimeF = piClass.getField("availableCheckTime");
+            final Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+            final Field settingsF = piClass.getField("settings");
+            final Field availF = piClass.getField("available");
+            final Field availTimeF = piClass.getField("availableCheckTime");
+            Field pf = null;
+            try { pf = piClass.getField("ping"); } catch (Throwable ignored) {}
+            final Field pingF = pf;
 
-            Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
-            Method curM = ProxyController.class.getMethod("getCurrentProxy");
-            Object curPi = null;
-            try { curPi = curM.invoke(pc); } catch (Throwable ignored) {}
-
-            java.util.HashSet<String> protectedKeys = new java.util.HashSet<String>();
+            final java.util.HashSet<String> protectedKeys = new java.util.HashSet<String>();
             if (recentlyAddedJson != null && !recentlyAddedJson.trim().isEmpty()) {
                 try {
                     JSONArray arr = new JSONArray(recentlyAddedJson);
@@ -1344,94 +1049,118 @@ public class Main {
                 } catch (Throwable ignored) {}
             }
 
-            int deleted = 0;
-            int remaining = list.size();
+            final int[] deletedBox = new int[]{0};
+            runOnUiSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ArrayList<?> list = pc.getProxyList();
+                        if (list == null || list.size() <= maxCount) return;
 
-            // Pass 1: remove dead proxies first (skipping current & protected)
-            for (int i = list.size() - 1; i >= 0 && remaining > maxCount; i--) {
-                Object pi = list.get(i);
-                if (pi == null || pi == curPi) continue;
-                try {
-                    ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                    if (ps != null) {
-                        String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
-                        String k2 = ps.getAddress().toLowerCase();
-                        if (protectedKeys.contains(k1) || protectedKeys.contains(k2)) continue;
-                    }
-                    boolean isDead = false;
-                    long avTime = availTimeF.getLong(pi);
-                    boolean av = availF.getBoolean(pi);
-                    if (avTime > 0 && !av) isDead = true;
+                        Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
+                        Method curM = ProxyController.class.getMethod("getCurrentProxy");
+                        Object curPi = null;
+                        try { curPi = curM.invoke(pc); } catch (Throwable ignored) {}
 
-                    if (isDead) {
-                        delM.invoke(pc, pi);
-                        deleted++;
-                        remaining--;
-                    }
-                } catch (Throwable ignored) {}
-            }
+                        int deleted = 0;
+                        int remaining = list.size();
 
-            // Pass 2: remove non-protected proxies (oldest/slowest) until remaining <= maxCount
-            if (remaining > maxCount) {
-                ArrayList<?> currentList = pc.getProxyList();
-                if (currentList != null) {
-                    ArrayList<Object> sorted = new ArrayList<Object>(currentList);
-                    Collections.sort(sorted, new Comparator<Object>() {
-                        @Override
-                        public int compare(Object a, Object b) {
-                            long pA = 0, pB = 0;
-                            try { pA = availTimeF.getLong(a); } catch (Throwable ignored) {}
-                            try { pB = availTimeF.getLong(b); } catch (Throwable ignored) {}
-                            return Long.compare(pB, pA);
+                        // Pass 1: remove dead proxies first (skipping current & protected)
+                        for (int i = list.size() - 1; i >= 0 && remaining > maxCount; i--) {
+                            Object pi = list.get(i);
+                            if (pi == null || pi == curPi) continue;
+                            try {
+                                ProxySettings ps = (ProxySettings) settingsF.get(pi);
+                                if (ps != null) {
+                                    String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
+                                    String k2 = ps.getAddress().toLowerCase();
+                                    if (protectedKeys.contains(k1) || protectedKeys.contains(k2)) continue;
+                                }
+                                long avTime = availTimeF.getLong(pi);
+                                boolean av = availF.getBoolean(pi);
+                                if (avTime > 0 && !av) {
+                                    delM.invoke(pc, pi);
+                                    deleted++;
+                                    remaining--;
+                                }
+                            } catch (Throwable ignored) {}
                         }
-                    });
 
-                    for (Object pi : sorted) {
-                        if (remaining <= maxCount) break;
-                        if (pi == null || pi == curPi) continue;
-                        try {
-                            ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                            if (ps != null) {
-                                String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
-                                String k2 = ps.getAddress().toLowerCase();
-                                if (protectedKeys.contains(k1) || protectedKeys.contains(k2)) continue;
+                        // Pass 2: remove non-protected proxies (oldest/slowest) until remaining <= maxCount
+                        if (remaining > maxCount) {
+                            ArrayList<?> currentList = pc.getProxyList();
+                            if (currentList != null) {
+                                ArrayList<Object> sorted = new ArrayList<Object>(currentList);
+                                Collections.sort(sorted, new Comparator<Object>() {
+                                    @Override
+                                    public int compare(Object a, Object b) {
+                                        long pA = Long.MAX_VALUE, pB = Long.MAX_VALUE;
+                                        try {
+                                            boolean avA = availF.getBoolean(a);
+                                            long pingA = (pingF != null) ? pingF.getLong(a) : 0L;
+                                            pA = avA ? (pingA > 0 ? pingA : 99999L) : Long.MAX_VALUE;
+                                        } catch (Throwable ignored) {}
+                                        try {
+                                            boolean avB = availF.getBoolean(b);
+                                            long pingB = (pingF != null) ? pingF.getLong(b) : 0L;
+                                            pB = avB ? (pingB > 0 ? pingB : 99999L) : Long.MAX_VALUE;
+                                        } catch (Throwable ignored) {}
+                                        return Long.compare(pB, pA);
+                                    }
+                                });
+
+                                for (Object pi : sorted) {
+                                    if (remaining <= maxCount) break;
+                                    if (pi == null || pi == curPi) continue;
+                                    try {
+                                        ProxySettings ps = (ProxySettings) settingsF.get(pi);
+                                        if (ps != null) {
+                                            String k1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
+                                            String k2 = ps.getAddress().toLowerCase();
+                                            if (protectedKeys.contains(k1) || protectedKeys.contains(k2)) continue;
+                                        }
+                                        delM.invoke(pc, pi);
+                                        deleted++;
+                                        remaining--;
+                                    } catch (Throwable ignored) {}
+                                }
                             }
-                            delM.invoke(pc, pi);
-                            deleted++;
-                            remaining--;
-                        } catch (Throwable ignored) {}
+                        }
+
+                        // Pass 3: strict enforcement - never exceed maxCount even if all are recently added
+                        if (remaining > maxCount) {
+                            ArrayList<?> currentList = pc.getProxyList();
+                            if (currentList != null) {
+                                for (int i = currentList.size() - 1; i >= 0 && remaining > maxCount; i--) {
+                                    Object pi = currentList.get(i);
+                                    if (pi == null || pi == curPi) continue;
+                                    try {
+                                        delM.invoke(pc, pi);
+                                        deleted++;
+                                        remaining--;
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+
+                        if (deleted > 0) {
+                            try {
+                                Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
+                                syncM.setAccessible(true);
+                                syncM.invoke(pc);
+                            } catch (Throwable ignored) {}
+                            pc.saveProxyList();
+                            try {
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            } catch (Throwable ignored) {}
+                        }
+                        deletedBox[0] = deleted;
+                    } catch (Throwable t) {
+                        Log.e(TAG, "pyEnforceProxyLimit UI error", t);
                     }
                 }
-            }
-
-            // Pass 3: strict enforcement - never exceed maxCount even if all are recently added
-            if (remaining > maxCount) {
-                ArrayList<?> currentList = pc.getProxyList();
-                if (currentList != null) {
-                    for (int i = currentList.size() - 1; i >= 0 && remaining > maxCount; i--) {
-                        Object pi = currentList.get(i);
-                        if (pi == null || pi == curPi) continue;
-                        try {
-                            delM.invoke(pc, pi);
-                            deleted++;
-                            remaining--;
-                        } catch (Throwable ignored) {}
-                    }
-                }
-            }
-
-            if (deleted > 0) {
-                try {
-                    Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
-                    syncM.setAccessible(true);
-                    syncM.invoke(pc);
-                } catch (Throwable ignored) {}
-                pc.saveProxyList();
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
-            }
-            return deleted;
+            }, 10000L);
+            return deletedBox[0];
         } catch (Throwable t) {
             Log.e(TAG, "pyEnforceProxyLimit error", t);
             return 0;
@@ -1440,6 +1169,10 @@ public class Main {
 
     private static ProxySettings findFirstAliveProxy(int timeoutMs) {
         try {
+            // Never run blocking socket/network checks on UI thread
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                return null;
+            }
             ProxyController pc = ProxyController.getInstance();
             ArrayList<?> list = pc.getProxyList();
             if (list == null || list.isEmpty()) return null;
@@ -1448,43 +1181,115 @@ public class Main {
             Field availF = piClass.getField("available");
             Field availTimeF = piClass.getField("availableCheckTime");
 
-            for (int i = 0; i < list.size(); i++) {
-                Object pi = list.get(i);
-                if (pi == null) continue;
-                try {
-                    boolean av = availF.getBoolean(pi);
-                    long avTime = availTimeF.getLong(pi);
-                    if (av && avTime > 0 && (SystemClock.elapsedRealtime() - avTime < 180000)) {
-                        ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                        if (ps != null && ps.isValid()) return ps;
-                    }
-                } catch (Throwable ignored) {}
-            }
-
+            long nowElapsed = SystemClock.elapsedRealtime();
+            final ArrayList<ProxySettings> preferred = new ArrayList<ProxySettings>();
+            final ArrayList<ProxySettings> unchecked = new ArrayList<ProxySettings>();
+            final ArrayList<ProxySettings> staleFailed = new ArrayList<ProxySettings>();
             for (int i = 0; i < list.size(); i++) {
                 Object pi = list.get(i);
                 if (pi == null) continue;
                 ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                if (ps != null && ps.isValid()) {
-                    try {
-                        boolean av = availF.getBoolean(pi);
-                        long avTime = availTimeF.getLong(pi);
-                        if (!av && avTime > 0 && (SystemClock.elapsedRealtime() - avTime < 180000)) {
-                            continue;
-                        }
-                    } catch (Throwable ignored) {}
-
-                    String t = ps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (ps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
-                    int port = ps.getPort() > 0 ? ps.getPort() : 443;
-                    int tcpPing = pyCheckProxy(t, ps.getAddress(), port, Math.min(timeoutMs, 1500));
-                    if (tcpPing >= 0) {
-                        int realPing = checkProxyReal(ps, timeoutMs);
-                        if (realPing >= 0) {
-                            return ps;
-                        }
+                if (ps == null || !ps.isValid()) continue;
+                try {
+                    boolean av = availF.getBoolean(pi);
+                    long avTime = availTimeF.getLong(pi);
+                    if (av && avTime > 0) {
+                        preferred.add(ps);
+                    } else if (!av && avTime > 0 && (nowElapsed - avTime < 30000L)) {
+                        staleFailed.add(ps);
+                    } else {
+                        unchecked.add(ps);
                     }
+                } catch (Throwable ignored) {
+                    unchecked.add(ps);
                 }
             }
+            final ArrayList<ProxySettings> candidates = new ArrayList<ProxySettings>();
+            candidates.addAll(preferred);
+            candidates.addAll(unchecked);
+            if (candidates.isEmpty()) {
+                candidates.addAll(staleFailed);
+            }
+            if (candidates.isEmpty()) return null;
+
+            final int effTimeout = Math.max(1500, timeoutMs);
+            CompletionService<ProxySettings> tcpCs = new ExecutorCompletionService<ProxySettings>(sTcpPool);
+            List<Future<ProxySettings>> tcpFutures = new ArrayList<Future<ProxySettings>>(candidates.size());
+            final java.util.concurrent.atomic.AtomicBoolean foundWinner = new java.util.concurrent.atomic.AtomicBoolean(false);
+            for (final ProxySettings ps : candidates) {
+                tcpFutures.add(tcpCs.submit(new Callable<ProxySettings>() {
+                    @Override
+                    public ProxySettings call() {
+                        if (foundWinner.get()) return null;
+                        String t = ps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (ps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
+                        int port = ps.getPort() > 0 ? ps.getPort() : 443;
+                        int tcpPing = pyCheckProxy(t, ps.getAddress(), port, Math.min(effTimeout, 2000));
+                        return tcpPing >= 0 ? ps : null;
+                    }
+                }));
+            }
+
+            CompletionService<ProxySettings> realCs = new ExecutorCompletionService<ProxySettings>(sRealPool);
+            List<Future<ProxySettings>> realFutures = new ArrayList<Future<ProxySettings>>();
+            int submittedReal = 0;
+            ProxySettings winner = null;
+
+            try {
+                for (int i = 0; i < candidates.size(); i++) {
+                    if (foundWinner.get()) break;
+                    try {
+                        Future<ProxySettings> tf = tcpCs.take();
+                        final ProxySettings ps = tf.get();
+                        if (ps != null) {
+                            submittedReal++;
+                            realFutures.add(realCs.submit(new Callable<ProxySettings>() {
+                                @Override
+                                public ProxySettings call() {
+                                    if (foundWinner.get()) return null;
+                                    int rp = checkProxyReal(ps, effTimeout);
+                                    if (rp >= 0) {
+                                        foundWinner.set(true);
+                                        return ps;
+                                    }
+                                    return null;
+                                }
+                            }));
+                            Future<ProxySettings> ready;
+                            while ((ready = realCs.poll()) != null) {
+                                ProxySettings r = ready.get();
+                                if (r != null) {
+                                    winner = r;
+                                    break;
+                                }
+                                submittedReal--;
+                            }
+                            if (winner != null) break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                while (winner == null && submittedReal > 0) {
+                    try {
+                        Future<ProxySettings> rf = realCs.take();
+                        submittedReal--;
+                        ProxySettings r = rf.get();
+                        if (r != null) {
+                            winner = r;
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                        submittedReal--;
+                    }
+                }
+            } finally {
+                foundWinner.set(true);
+                for (Future<ProxySettings> f : tcpFutures) {
+                    try { if (!f.isDone()) f.cancel(true); } catch (Throwable ignored) {}
+                }
+                for (Future<ProxySettings> f : realFutures) {
+                    try { if (!f.isDone()) f.cancel(true); } catch (Throwable ignored) {}
+                }
+            }
+            return winner;
         } catch (Throwable t) {
             Log.e(TAG, "findFirstAliveProxy error", t);
         }
@@ -1492,24 +1297,57 @@ public class Main {
     }
 
     private static void applyProxySettings(ProxySettings settings) {
+        applyProxySettings(settings, true);
+    }
+
+    private static void applyProxySettings(final ProxySettings settings, final boolean notifyConnectionsManager) {
         try {
-            ProxyController pc = ProxyController.getInstance();
-            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-            Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
-            Object proxyInfo = ctor.newInstance(settings);
-            try {
-                Method addM = ProxyController.class.getMethod("addProxy", piClass);
-                Object added = addM.invoke(pc, proxyInfo);
-                if (added != null) {
-                    proxyInfo = added;
+            if (settings == null || !settings.isValid()) return;
+            runOnUiSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyController pc = ProxyController.getInstance();
+                        Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+                        Object proxyInfo = findExistingProxyInfo(pc, settings);
+                        if (proxyInfo == null) {
+                            Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
+                            proxyInfo = ctor.newInstance(settings);
+                            try {
+                                Method addM = ProxyController.class.getMethod("addProxy", piClass);
+                                Object added = addM.invoke(pc, proxyInfo);
+                                if (added != null) {
+                                    proxyInfo = added;
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        Method setCurM = ProxyController.class.getMethod("setCurrentProxy", piClass);
+                        setCurM.invoke(pc, proxyInfo);
+                        pc.saveProxyList();
+                        try {
+                            android.content.SharedPreferences.Editor editor = org.telegram.messenger.MessagesController.getGlobalMainSettings().edit();
+                            editor.putBoolean("proxy_enabled", true);
+                            settings.toSharedPreferences(editor);
+                            editor.apply();
+                        } catch (Throwable ignored) {}
+                        lastKnownProxyEnabled = true;
+                        if (notifyConnectionsManager) {
+                            internalApplyingProxy = true;
+                            try {
+                                ConnectionsManager.setProxySettings(true, settings);
+                            } catch (Throwable ignored) {
+                            } finally {
+                                internalApplyingProxy = false;
+                            }
+                        }
+                        try {
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                        } catch (Throwable ignored) {}
+                    } catch (Throwable t) {
+                        Log.e(TAG, "applyProxySettings UI error", t);
+                    }
                 }
-            } catch (Throwable ignored) {}
-            Method setCurM = ProxyController.class.getMethod("setCurrentProxy", piClass);
-            setCurM.invoke(pc, proxyInfo);
-            pc.saveProxyList();
-            try {
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-            } catch (Throwable ignored) {}
+            }, 8000L);
         } catch (Throwable t) {
             Log.e(TAG, "applyProxySettings error", t);
         }
@@ -1517,21 +1355,34 @@ public class Main {
 
     public static boolean pyAddProxy(String link) {
         try {
-            if (link == null || link.isEmpty()) return false;
-            Uri uri = Uri.parse(link);
-            ProxySettings settings = ProxySettings.fromUri(uri);
+            final ProxySettings settings = parseProxySettingsFromLink(link);
             if (settings != null && settings.isValid()) {
-                Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-                Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
-                Object proxyInfo = ctor.newInstance(settings);
-                ProxyController pc = ProxyController.getInstance();
-                Method addM = ProxyController.class.getMethod("addProxy", piClass);
-                addM.invoke(pc, proxyInfo);
-                pc.saveProxyList();
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
-                return true;
+                final boolean[] okBox = new boolean[]{false};
+                runOnUiSync(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            ProxyController pc = ProxyController.getInstance();
+                            if (findExistingProxyInfo(pc, settings) != null) {
+                                okBox[0] = true;
+                                return;
+                            }
+                            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+                            Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
+                            Object proxyInfo = ctor.newInstance(settings);
+                            Method addM = ProxyController.class.getMethod("addProxy", piClass);
+                            addM.invoke(pc, proxyInfo);
+                            pc.saveProxyList();
+                            try {
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            } catch (Throwable ignored) {}
+                            okBox[0] = true;
+                        } catch (Throwable t) {
+                            Log.e(TAG, "pyAddProxy UI error", t);
+                        }
+                    }
+                }, 8000L);
+                return okBox[0];
             }
         } catch (Throwable t) {
             Log.e(TAG, "pyAddProxy error", t);
@@ -1596,71 +1447,90 @@ public class Main {
     }
 
     public static boolean pyClearAllProxies() {
+        final boolean[] okBox = new boolean[]{false};
         try {
-            ProxyController pc = ProxyController.getInstance();
-            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-            Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
+            runOnUiSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyController pc = ProxyController.getInstance();
+                        Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+                        Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
 
-            // 1. Delete all proxies via deleteProxy
-            ArrayList<?> list = pc.getProxyList();
-            if (list != null) {
-                for (int i = 0; i < list.size(); i++) {
-                    Object pi = list.get(i);
-                    if (pi != null) {
+                        // 1. Delete all proxies via deleteProxy
+                        ArrayList<?> list = pc.getProxyList();
+                        if (list != null) {
+                            for (int i = 0; i < list.size(); i++) {
+                                Object pi = list.get(i);
+                                if (pi != null) {
+                                    try {
+                                        delM.invoke(pc, pi);
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+
+                        // 2. Clear internal proxyList via reflection
                         try {
-                            delM.invoke(pc, pi);
+                            Field f = ProxyController.class.getDeclaredField("proxyList");
+                            f.setAccessible(true);
+                            ArrayList<?> internalList = (ArrayList<?>) f.get(pc);
+                            if (internalList != null) {
+                                internalList.clear();
+                            }
                         } catch (Throwable ignored) {}
+
+                        // 3. Clear pinned proxies and custom names
+                        try {
+                            pc.clearAll();
+                        } catch (Throwable ignored) {}
+
+                        // 4. Disable and nullify currentProxy
+                        try {
+                            Field curF = ProxyController.class.getDeclaredField("currentProxy");
+                            curF.setAccessible(true);
+                            curF.set(pc, null);
+                        } catch (Throwable ignored) {}
+
+                        try {
+                            SharedConfig.currentProxy = null;
+                            if (SharedConfig.proxyList != null) {
+                                SharedConfig.proxyList.clear();
+                            }
+                        } catch (Throwable ignored) {}
+
+                        try {
+                            android.content.SharedPreferences.Editor editor = org.telegram.messenger.MessagesController.getGlobalMainSettings().edit();
+                            ProxySettings.EMPTY.toSharedPreferences(editor);
+                            editor.putBoolean("proxy_enabled", false);
+                            editor.apply();
+                        } catch (Throwable ignored) {}
+
+                        lastKnownProxyEnabled = false;
+                        try {
+                            ConnectionsManager.setProxySettings(false, null);
+                        } catch (Throwable ignored) {}
+
+                        // 5. Sync and save
+                        try {
+                            Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
+                            syncM.setAccessible(true);
+                            syncM.invoke(pc);
+                        } catch (Throwable ignored) {}
+
+                        pc.saveProxyList();
+
+                        try {
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                        } catch (Throwable ignored) {}
+
+                        okBox[0] = true;
+                    } catch (Throwable t) {
+                        Log.e(TAG, "pyClearAllProxies UI error", t);
                     }
                 }
-            }
-
-            // 2. Clear internal proxyList via reflection
-            try {
-                Field f = ProxyController.class.getDeclaredField("proxyList");
-                f.setAccessible(true);
-                ArrayList<?> internalList = (ArrayList<?>) f.get(pc);
-                if (internalList != null) {
-                    internalList.clear();
-                }
-            } catch (Throwable ignored) {}
-
-            // 3. Clear pinned proxies and custom names
-            try {
-                pc.clearAll();
-            } catch (Throwable ignored) {}
-
-            // 4. Disable and nullify currentProxy
-            try {
-                Field curF = ProxyController.class.getDeclaredField("currentProxy");
-                curF.setAccessible(true);
-                curF.set(pc, null);
-            } catch (Throwable ignored) {}
-
-            try {
-                SharedConfig.currentProxy = null;
-                if (SharedConfig.proxyList != null) {
-                    SharedConfig.proxyList.clear();
-                }
-            } catch (Throwable ignored) {}
-
-            try {
-                ConnectionsManager.setProxySettings(false, null);
-            } catch (Throwable ignored) {}
-
-            // 5. Sync and save
-            try {
-                Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
-                syncM.setAccessible(true);
-                syncM.invoke(pc);
-            } catch (Throwable ignored) {}
-
-            pc.saveProxyList();
-
-            try {
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-            } catch (Throwable ignored) {}
-
-            return true;
+            }, 10000L);
+            return okBox[0];
         } catch (Throwable t) {
             Log.e(TAG, "pyClearAllProxies error", t);
             return false;
@@ -1714,162 +1584,158 @@ public class Main {
         return false;
     }
 
-    public static boolean pyRemoveProxyByLink(String link) {
+    public static boolean pyRemoveProxyByLink(final String link) {
         try {
-            String[] hp = extractHostAndPort(link);
+            final String[] hp = extractHostAndPort(link);
             if (hp == null) return false;
-            String tAddr = hp[0];
-            int tPort = Integer.parseInt(hp[1]);
+            final String tAddr = hp[0];
+            final int tPort = Integer.parseInt(hp[1]);
+            final boolean[] deletedBox = new boolean[]{false};
 
-            ProxyController pc = ProxyController.getInstance();
-            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-            Field settingsF = piClass.getField("settings");
-            Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
+            runOnUiSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyController pc = ProxyController.getInstance();
+                        Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+                        Field settingsF = piClass.getField("settings");
+                        Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
 
-            ArrayList<?> internalList = null;
-            try {
-                Field f = ProxyController.class.getDeclaredField("proxyList");
-                f.setAccessible(true);
-                internalList = (ArrayList<?>) f.get(pc);
-            } catch (Throwable ignored) {}
+                        ArrayList<?> internalList = null;
+                        try {
+                            Field f = ProxyController.class.getDeclaredField("proxyList");
+                            f.setAccessible(true);
+                            internalList = (ArrayList<?>) f.get(pc);
+                        } catch (Throwable ignored) {}
 
-            ArrayList<?> list = pc.getProxyList();
-            boolean deleted = false;
+                        ArrayList<?> list = pc.getProxyList();
+                        boolean deleted = false;
 
-            if (list != null && !list.isEmpty()) {
-                for (int i = 0; i < list.size(); i++) {
-                    Object pi = list.get(i);
-                    if (pi == null) continue;
-                    ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                    if (ps != null && ps.getAddress() != null) {
-                        boolean match = (tPort > 0) ?
-                            (ps.getAddress().equalsIgnoreCase(tAddr) && ps.getPort() == tPort) :
-                            ps.getAddress().equalsIgnoreCase(tAddr);
-                        if (match) {
+                        if (list != null && !list.isEmpty()) {
+                            for (int i = 0; i < list.size(); i++) {
+                                Object pi = list.get(i);
+                                if (pi == null) continue;
+                                ProxySettings ps = (ProxySettings) settingsF.get(pi);
+                                if (ps != null && ps.getAddress() != null) {
+                                    boolean match = (tPort > 0) ?
+                                        (ps.getAddress().equalsIgnoreCase(tAddr) && ps.getPort() == tPort) :
+                                        ps.getAddress().equalsIgnoreCase(tAddr);
+                                    if (match) {
+                                        try {
+                                            delM.invoke(pc, pi);
+                                            deleted = true;
+                                        } catch (Throwable ignored) {
+                                            if (internalList != null && internalList.remove(pi)) {
+                                                deleted = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!deleted && internalList != null) {
+                            for (int i = internalList.size() - 1; i >= 0; i--) {
+                                Object pi = internalList.get(i);
+                                if (pi == null) continue;
+                                ProxySettings ps = (ProxySettings) settingsF.get(pi);
+                                if (ps != null && ps.getAddress() != null) {
+                                    boolean match = (tPort > 0) ?
+                                        (ps.getAddress().equalsIgnoreCase(tAddr) && ps.getPort() == tPort) :
+                                        ps.getAddress().equalsIgnoreCase(tAddr);
+                                    if (match) {
+                                        internalList.remove(i);
+                                        deleted = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (deleted) {
                             try {
-                                delM.invoke(pc, pi);
-                                deleted = true;
+                                Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
+                                syncM.setAccessible(true);
+                                syncM.invoke(pc);
                             } catch (Throwable ignored) {}
-                            if (internalList != null) {
-                                internalList.remove(pi);
-                                deleted = true;
-                            }
+                            pc.saveProxyList();
+                            try {
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            } catch (Throwable ignored) {}
+                            deletedBox[0] = true;
                         }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "pyRemoveProxyByLink UI error", t);
                     }
                 }
-            }
-
-            if (internalList != null) {
-                for (int i = internalList.size() - 1; i >= 0; i--) {
-                    Object pi = internalList.get(i);
-                    if (pi == null) continue;
-                    ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                    if (ps != null && ps.getAddress() != null) {
-                        boolean match = (tPort > 0) ?
-                            (ps.getAddress().equalsIgnoreCase(tAddr) && ps.getPort() == tPort) :
-                            ps.getAddress().equalsIgnoreCase(tAddr);
-                        if (match) {
-                            try { delM.invoke(pc, pi); } catch (Throwable ignored) {}
-                            internalList.remove(i);
-                            deleted = true;
-                        }
-                    }
-                }
-            }
-
-            try {
-                if (SharedConfig.proxyList != null) {
-                    for (int i = SharedConfig.proxyList.size() - 1; i >= 0; i--) {
-                        Object pi = SharedConfig.proxyList.get(i);
-                        if (pi == null) continue;
-                        ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                        if (ps != null && ps.getAddress() != null) {
-                            boolean match = (tPort > 0) ?
-                                (ps.getAddress().equalsIgnoreCase(tAddr) && ps.getPort() == tPort) :
-                                ps.getAddress().equalsIgnoreCase(tAddr);
-                            if (match) {
-                                SharedConfig.proxyList.remove(i);
-                                deleted = true;
-                            }
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
-
-            if (deleted) {
-                try {
-                    Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
-                    syncM.setAccessible(true);
-                    syncM.invoke(pc);
-                } catch (Throwable ignored) {}
-                pc.saveProxyList();
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
-                return true;
-            }
+            }, 8000L);
+            return deletedBox[0];
         } catch (Throwable t) {
             Log.e(TAG, "pyRemoveProxyByLink error", t);
         }
         return false;
     }
 
-    public static int pyAddAllProxies(String jsonLinks) {
-        int added = 0;
+    public static int pyAddAllProxies(final String jsonLinks) {
+        final int[] addedBox = new int[]{0};
         try {
             if (jsonLinks == null || jsonLinks.isEmpty()) return 0;
-            JSONArray arr = new JSONArray(jsonLinks);
-            ProxyController pc = ProxyController.getInstance();
-            Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-            Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
-            Method addM = ProxyController.class.getMethod("addProxy", piClass);
-            Field settingsF = piClass.getField("settings");
+            final JSONArray arr = new JSONArray(jsonLinks);
+            if (arr.length() == 0) return 0;
 
-            ArrayList<?> existing = pc.getProxyList();
+            runOnUiSync(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyController pc = ProxyController.getInstance();
+                        Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
+                        Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
+                        Method addM = ProxyController.class.getMethod("addProxy", piClass);
+                        Field settingsF = piClass.getField("settings");
 
-            for (int i = 0; i < arr.length(); i++) {
-                String link = arr.optString(i, "");
-                if (link.isEmpty()) continue;
-                Uri uri = Uri.parse(link);
-                ProxySettings settings = ProxySettings.fromUri(uri);
-                if (settings != null && settings.isValid()) {
-                    boolean exists = false;
-                    if (existing != null) {
-                        for (int j = 0; j < existing.size(); j++) {
-                            Object epi = existing.get(j);
-                            if (epi == null) continue;
-                            ProxySettings eps = (ProxySettings) settingsF.get(epi);
-                            if (eps != null && eps.getAddress() != null) {
-                                if (settings.getType() == ProxySettings.Type.WEB && eps.getType() == ProxySettings.Type.WEB) {
-                                    if (eps.getAddress().equalsIgnoreCase(settings.getAddress())) {
-                                        exists = true;
-                                        break;
-                                    }
-                                } else if (eps.getAddress().equalsIgnoreCase(settings.getAddress()) &&
-                                    eps.getPort() == settings.getPort()) {
-                                    exists = true;
-                                    break;
+                        ArrayList<?> existing = pc.getProxyList();
+                        java.util.HashSet<String> seenKeys = new java.util.HashSet<String>();
+                        if (existing != null) {
+                            for (int j = 0; j < existing.size(); j++) {
+                                Object epi = existing.get(j);
+                                if (epi == null) continue;
+                                ProxySettings eps = (ProxySettings) settingsF.get(epi);
+                                if (eps != null && eps.getAddress() != null) {
+                                    seenKeys.add(buildSettingsDedupKey(eps));
                                 }
                             }
                         }
-                    }
-                    if (!exists) {
-                        Object proxyInfo = ctor.newInstance(settings);
-                        addM.invoke(pc, proxyInfo);
-                        added++;
+
+                        int added = 0;
+                        for (int i = 0; i < arr.length(); i++) {
+                            String link = arr.optString(i, "");
+                            if (link.isEmpty()) continue;
+                            ProxySettings settings = parseProxySettingsFromLink(link);
+                            if (settings != null && settings.isValid()) {
+                                String sk = buildSettingsDedupKey(settings);
+                                if (!seenKeys.contains(sk)) {
+                                    seenKeys.add(sk);
+                                    Object proxyInfo = ctor.newInstance(settings);
+                                    addM.invoke(pc, proxyInfo);
+                                    added++;
+                                }
+                            }
+                        }
+                        if (added > 0) {
+                            pc.saveProxyList();
+                            try {
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            } catch (Throwable ignored) {}
+                        }
+                        addedBox[0] = added;
+                    } catch (Throwable t) {
+                        Log.e(TAG, "pyAddAllProxies UI error", t);
                     }
                 }
-            }
-            if (added > 0) {
-                pc.saveProxyList();
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
-            }
+            }, 10000L);
         } catch (Throwable t) {
             Log.e(TAG, "pyAddAllProxies error", t);
         }
-        return added;
+        return addedBox[0];
     }
 
     public static volatile String lastChannelOrderJson = "";
@@ -2132,17 +1998,7 @@ public class Main {
         try {
             ProxySettings working = findFirstAliveProxy(timeoutMs > 0 ? timeoutMs : 1500);
             if (working != null && working.isValid()) {
-                applyProxySettings(working);
-                try {
-                    android.content.SharedPreferences.Editor editor = org.telegram.messenger.MessagesController.getGlobalMainSettings().edit();
-                    editor.putBoolean("proxy_enabled", true);
-                    working.toSharedPreferences(editor);
-                    editor.apply();
-                } catch (Throwable ignored) {}
-                ConnectionsManager.setProxySettings(true, working);
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
+                applyProxySettings(working, true);
                 return true;
             }
         } catch (Throwable t) {
@@ -2157,29 +2013,9 @@ public class Main {
 
     public static boolean pyApplyProxy(String link) {
         try {
-            if (link == null || link.isEmpty()) return false;
-            Uri uri = Uri.parse(link);
-            ProxySettings settings = ProxySettings.fromUri(uri);
+            ProxySettings settings = parseProxySettingsFromLink(link);
             if (settings != null && settings.isValid()) {
-                Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
-                Constructor<?> ctor = piClass.getConstructor(ProxySettings.class);
-                Object proxyInfo = ctor.newInstance(settings);
-                ProxyController pc = ProxyController.getInstance();
-                Method addM = ProxyController.class.getMethod("addProxy", piClass);
-                Object addedInfo = addM.invoke(pc, proxyInfo);
-                Method setCurM = ProxyController.class.getMethod("setCurrentProxy", piClass);
-                setCurM.invoke(pc, addedInfo != null ? addedInfo : proxyInfo);
-                pc.saveProxyList();
-                try {
-                    android.content.SharedPreferences.Editor editor = org.telegram.messenger.MessagesController.getGlobalMainSettings().edit();
-                    editor.putBoolean("proxy_enabled", true);
-                    settings.toSharedPreferences(editor);
-                    editor.apply();
-                } catch (Throwable ignored) {}
-                ConnectionsManager.setProxySettings(true, settings);
-                try {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                } catch (Throwable ignored) {}
+                applyProxySettings(settings, true);
                 return true;
             }
         } catch (Throwable t) {
@@ -2191,26 +2027,33 @@ public class Main {
     public static int pyCheckProxy(String type, String host, int port, int timeoutMs) {
         Socket socket = null;
         try {
+            String checkHost = host != null ? host.trim() : "";
+            int slashIdx = checkHost.indexOf('/');
+            if (slashIdx > 0) {
+                checkHost = checkHost.substring(0, slashIdx);
+            }
+            if (checkHost.isEmpty()) return -1;
+            int effTimeout = Math.max(500, timeoutMs);
             int checkPort = (port > 0) ? port : 443;
             long startTime = System.currentTimeMillis();
             socket = new Socket();
-            socket.setSoTimeout(timeoutMs);
-            socket.connect(new InetSocketAddress(host, checkPort), timeoutMs);
+            socket.setSoTimeout(effTimeout);
+            socket.connect(new InetSocketAddress(checkHost, checkPort), effTimeout);
             long ping = System.currentTimeMillis() - startTime;
 
             if ("SOCKS5".equalsIgnoreCase(type)) {
                 OutputStream os = socket.getOutputStream();
                 InputStream is = socket.getInputStream();
-                os.write(new byte[]{0x05, 0x01, 0x00});
+                os.write(new byte[]{0x05, 0x02, 0x00, 0x02});
                 os.flush();
                 byte[] response = new byte[2];
                 int read = is.read(response);
-                if (read >= 2 && response[0] == 0x05) {
-                    return (int) ping;
+                if (read >= 2 && response[0] == 0x05 && response[1] != (byte) 0xFF) {
+                    return (int) Math.max(1L, ping);
                 }
                 return -1;
             } else {
-                return (int) ping;
+                return (int) Math.max(1L, ping);
             }
         } catch (Throwable t) {
             return -1;
@@ -2227,11 +2070,29 @@ public class Main {
         return pyCheckProxy(type, host, (int) port, (int) timeoutMs);
     }
 
+    public static String pyGetCachedCountry(String host) {
+        if (host == null || host.trim().isEmpty()) {
+            return "{}";
+        }
+        String h = host.trim().toLowerCase();
+        int slashIdx = h.indexOf('/');
+        if (slashIdx > 0) {
+            h = h.substring(0, slashIdx);
+        }
+        String cached = GEO_CACHE.get(h);
+        return cached != null ? cached : "{}";
+    }
+
     public static String pyResolveCountry(String host) {
         if (host == null || host.trim().isEmpty()) {
             return "{}";
         }
         String h = host.trim().toLowerCase();
+        int slashIdx = h.indexOf('/');
+        if (slashIdx > 0) {
+            h = h.substring(0, slashIdx);
+        }
+        if (h.isEmpty()) return "{}";
         String cached = GEO_CACHE.get(h);
         if (cached != null) return cached;
 
@@ -2242,7 +2103,7 @@ public class Main {
                 ip = addr.getHostAddress();
                 cached = GEO_CACHE.get(ip);
                 if (cached != null) {
-                    GEO_CACHE.put(h, cached);
+                    putGeoCache(h, cached);
                     return cached;
                 }
             }
@@ -2253,8 +2114,8 @@ public class Main {
         try {
             URL url = new URL("https://api.country.is/" + ip);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(2000);
-            conn.setReadTimeout(2000);
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(1500);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0");
             if (conn.getResponseCode() == 200) {
                 BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
@@ -2279,8 +2140,8 @@ public class Main {
                     out.put("country", name);
                     out.put("country_code", code);
                     String resStr = out.toString();
-                    GEO_CACHE.put(h, resStr);
-                    GEO_CACHE.put(ip, resStr);
+                    putGeoCache(h, resStr);
+                    putGeoCache(ip, resStr);
                     return resStr;
                 }
             }
@@ -2295,8 +2156,8 @@ public class Main {
         try {
             URL url = new URL("https://freeipapi.com/api/json/" + ip);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(2500);
-            conn.setReadTimeout(2500);
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(1500);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0");
             if (conn.getResponseCode() == 200) {
                 BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
@@ -2320,8 +2181,8 @@ public class Main {
                     out.put("country", countryName);
                     out.put("country_code", code);
                     String resStr = out.toString();
-                    GEO_CACHE.put(h, resStr);
-                    GEO_CACHE.put(ip, resStr);
+                    putGeoCache(h, resStr);
+                    putGeoCache(ip, resStr);
                     return resStr;
                 }
             }
@@ -2348,13 +2209,21 @@ public class Main {
         }
     }
 
-    private static final java.util.concurrent.Semaphore REAL_CHECK_SEM = new java.util.concurrent.Semaphore(12);
+    // Match tgnet's PROXY_CONNECTIONS_COUNT (4) and WebProxyConnectionTester's serial queue (1)
+    private static final java.util.concurrent.Semaphore REAL_CHECK_SEM = new java.util.concurrent.Semaphore(4);
+    private static final java.util.concurrent.Semaphore WEB_CHECK_SEM = new java.util.concurrent.Semaphore(1);
 
     private static int checkProxyReal(final ProxySettings settings, int timeoutMs) {
         if (settings == null || !settings.isValid()) return -1;
+        final boolean isWeb = settings.getType() == ProxySettings.Type.WEB;
+        final java.util.concurrent.Semaphore sem = isWeb ? WEB_CHECK_SEM : REAL_CHECK_SEM;
         boolean acquired = false;
         try {
-            acquired = REAL_CHECK_SEM.tryAcquire(15000L, TimeUnit.MILLISECONDS);
+            sem.acquire();
+            acquired = true;
+            if (Thread.currentThread().isInterrupted()) {
+                return -1;
+            }
             final long[] result = new long[]{-1L};
             final CountDownLatch latch = new CountDownLatch(1);
             final int account = UserConfig.selectedAccount;
@@ -2365,16 +2234,48 @@ public class Main {
                     latch.countDown();
                 }
             });
-            long waitMs = Math.max(8000L, (long) timeoutMs * 2L);
+            long waitMs = isWeb
+                    ? Math.max(32000L, (long) timeoutMs * 4L)
+                    : Math.max(12000L, (long) timeoutMs + 8000L);
             boolean finished = latch.await(waitMs, TimeUnit.MILLISECONDS);
             if (!finished) return -1;
             return result[0] >= 0 ? (int) result[0] : -1;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return -1;
         } catch (Throwable t) {
             Log.e(TAG, "checkProxyReal error", t);
-            return -2;
+            return -1;
         } finally {
             if (acquired) {
-                REAL_CHECK_SEM.release();
+                sem.release();
+            }
+        }
+    }
+
+    private static boolean probeWebProxyTls(ProxySettings ps, int timeoutMs) {
+        if (ps == null || ps.getType() != ProxySettings.Type.WEB) return true;
+        HttpURLConnection conn = null;
+        try {
+            String addr = ps.getAddress();
+            int sl = addr.indexOf('/');
+            String host = sl >= 0 ? addr.substring(0, sl) : addr;
+            String path = sl >= 0 ? addr.substring(sl + 1) : "";
+            String bridgePath = path.isEmpty() ? "/" : "/" + path + "/";
+            URL url = new URL("https://" + host + bridgePath);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("HEAD");
+            conn.setInstanceFollowRedirects(false);
+            int to = Math.min(Math.max(800, timeoutMs), 1800);
+            conn.setConnectTimeout(to);
+            conn.setReadTimeout(to);
+            int code = conn.getResponseCode();
+            return code > 0 && code < 500;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
             }
         }
     }
@@ -2385,15 +2286,15 @@ public class Main {
             int len = arr.length();
             if (len == 0) return "[]";
 
-            int threads = Math.min(16, Math.max(2, len));
-            ExecutorService executor = Executors.newFixedThreadPool(threads);
-            List<Future<JSONObject>> futures = new ArrayList<Future<JSONObject>>();
-            final List<JSONObject> tcpFallback = Collections.synchronizedList(new ArrayList<JSONObject>());
+            final int effTimeout = Math.max(1500, timeoutMs);
+            final int tcpTimeout = Math.min(effTimeout, 1500);
+
+            // Stage 1: fast parallel TCP (+ HTTPS bridge probe for WebProxy) pre-filter
+            List<Future<JSONObject>> tcpFutures = new ArrayList<Future<JSONObject>>();
 
             for (int i = 0; i < len; i++) {
                 final JSONObject item = arr.getJSONObject(i);
-                final int finalTimeout = timeoutMs;
-                futures.add(executor.submit(new Callable<JSONObject>() {
+                tcpFutures.add(sTcpPool.submit(new Callable<JSONObject>() {
                     @Override
                     public JSONObject call() {
                         try {
@@ -2405,43 +2306,122 @@ public class Main {
                             }
                             if (server.isEmpty() || port <= 0) return null;
 
-                            // Stage 1: TCP pre-filter (3s max so slower valid proxies aren't dropped)
-                            int tcpPing = pyCheckProxy(type, server, port, Math.min(finalTimeout, 3000));
-                            if (tcpPing < 0) return null;
-
-                            JSONObject tcpRes = new JSONObject(item.toString());
-                            tcpRes.put("ping", tcpPing);
-                            tcpFallback.add(tcpRes);
-
-                            // Stage 2: real Telegram native checkProxy verification (fallback to tcpPing if native fails for all)
                             String link = item.optString("link", "");
                             if (link.isEmpty()) link = item.optString("url", "");
                             ProxySettings ps = parseProxySettingsFromLink(link);
-                            int realPing = tcpPing;
-                            if (ps != null && ps.isValid()) {
-                                int nativeRes = checkProxyReal(ps, finalTimeout);
-                                if (nativeRes == -2) {
-                                    realPing = tcpPing;
-                                } else if (nativeRes < 0) {
-                                    return null;
-                                } else {
-                                    realPing = nativeRes;
-                                }
+                            if (ps == null || !ps.isValid()) return null;
+
+                            int tcpPing = pyCheckProxy(type, server, port, tcpTimeout);
+                            if (tcpPing < 0) return null;
+
+                            if (ps.getType() == ProxySettings.Type.WEB && !probeWebProxyTls(ps, tcpTimeout)) {
+                                return null;
                             }
 
-                            JSONObject res = new JSONObject(item.toString());
-                            res.put("ping", realPing);
-                            return res;
+                            JSONObject out = new JSONObject(item.toString());
+                            out.put("_tcp_ping", tcpPing);
+                            out.put("_link_resolved", link);
+                            return out;
                         } catch (Throwable ignored) {}
                         return null;
                     }
                 }));
             }
 
-            executor.shutdown();
+            List<JSONObject> tcpPassed = new ArrayList<JSONObject>();
+            long tcpDeadline = System.currentTimeMillis() + tcpTimeout + 1500L;
+            for (Future<JSONObject> f : tcpFutures) {
+                try {
+                    long rem = tcpDeadline - System.currentTimeMillis();
+                    if (rem <= 0) {
+                        f.cancel(true);
+                        continue;
+                    }
+                    JSONObject res = f.get(rem, TimeUnit.MILLISECONDS);
+                    if (res != null) {
+                        tcpPassed.add(res);
+                    }
+                } catch (Throwable ignored) {
+                    try { f.cancel(true); } catch (Throwable ignored2) {}
+                }
+            }
+
+            if (tcpPassed.isEmpty()) return "[]";
+
+            // Sort fastest TCP responders first so tgnet checks best candidates first
+            Collections.sort(tcpPassed, new Comparator<JSONObject>() {
+                @Override
+                public int compare(JSONObject a, JSONObject b) {
+                    return Integer.compare(a.optInt("_tcp_ping", 99999), b.optInt("_tcp_ping", 99999));
+                }
+            });
+
+            // Separate fast MTProto/SOCKS5 from serial WebProxy checks so WebView never blocks or hangs scan
+            List<JSONObject> fastPassed = new ArrayList<JSONObject>();
+            List<JSONObject> webPassed = new ArrayList<JSONObject>();
+            for (JSONObject item : tcpPassed) {
+                if ("WebProxy".equalsIgnoreCase(item.optString("type", ""))) {
+                    webPassed.add(item);
+                } else {
+                    fastPassed.add(item);
+                }
+            }
+
+            List<Future<JSONObject>> realFutures = new ArrayList<Future<JSONObject>>();
+            if (!fastPassed.isEmpty()) {
+                for (final JSONObject item : fastPassed) {
+                    realFutures.add(sRealPool.submit(new Callable<JSONObject>() {
+                        @Override
+                        public JSONObject call() {
+                            try {
+                                String link = item.optString("_link_resolved", "");
+                                ProxySettings ps = parseProxySettingsFromLink(link);
+                                if (ps == null || !ps.isValid()) return null;
+                                int realPing = checkProxyReal(ps, effTimeout);
+                                if (realPing < 0) return null;
+
+                                item.remove("_tcp_ping");
+                                item.remove("_link_resolved");
+                                item.put("ping", realPing);
+                                return item;
+                            } catch (Throwable ignored) {}
+                            return null;
+                        }
+                    }));
+                }
+            }
+
+            List<Future<JSONObject>> webFutures = new ArrayList<Future<JSONObject>>();
+            ExecutorService webPool = null;
+            if (!webPassed.isEmpty()) {
+                int webLimit = Math.min(webPassed.size(), 3);
+                webPool = Executors.newSingleThreadExecutor();
+                for (int w = 0; w < webLimit; w++) {
+                    final JSONObject item = webPassed.get(w);
+                    webFutures.add(webPool.submit(new Callable<JSONObject>() {
+                        @Override
+                        public JSONObject call() {
+                            try {
+                                String link = item.optString("_link_resolved", "");
+                                ProxySettings ps = parseProxySettingsFromLink(link);
+                                if (ps == null || !ps.isValid()) return null;
+                                int realPing = checkProxyReal(ps, effTimeout);
+                                if (realPing < 0) return null;
+
+                                item.remove("_tcp_ping");
+                                item.remove("_link_resolved");
+                                item.put("ping", realPing);
+                                return item;
+                            } catch (Throwable ignored) {}
+                            return null;
+                        }
+                    }));
+                }
+                webPool.shutdown();
+            }
 
             List<JSONObject> alive = new ArrayList<JSONObject>();
-            for (Future<JSONObject> f : futures) {
+            for (Future<JSONObject> f : realFutures) {
                 try {
                     JSONObject res = f.get();
                     if (res != null) {
@@ -2449,9 +2429,26 @@ public class Main {
                     }
                 } catch (Throwable ignored) {}
             }
-
-            if (alive.isEmpty() && !tcpFallback.isEmpty()) {
-                alive.addAll(tcpFallback);
+            if (!webFutures.isEmpty()) {
+                long webDeadline = System.currentTimeMillis() + 14000L;
+                for (Future<JSONObject> wf : webFutures) {
+                    try {
+                        long rem = webDeadline - System.currentTimeMillis();
+                        if (rem <= 0) {
+                            wf.cancel(true);
+                            continue;
+                        }
+                        JSONObject res = wf.get(rem, TimeUnit.MILLISECONDS);
+                        if (res != null) {
+                            alive.add(res);
+                        }
+                    } catch (Throwable ignored) {
+                        try { wf.cancel(true); } catch (Throwable ignored2) {}
+                    }
+                }
+                if (webPool != null) {
+                    webPool.shutdownNow();
+                }
             }
 
             Collections.sort(alive, new Comparator<JSONObject>() {
@@ -2463,6 +2460,8 @@ public class Main {
 
             for (JSONObject o : alive) {
                 String server = o.optString("server", "").trim().toLowerCase();
+                int sl = server.indexOf('/');
+                if (sl > 0) server = server.substring(0, sl);
                 if (!server.isEmpty() && !o.has("country")) {
                     String cached = GEO_CACHE.get(server);
                     if (cached != null) {
@@ -2509,37 +2508,57 @@ public class Main {
                             if (pi == null) continue;
                             ProxySettings eps = (ProxySettings) settingsF.get(pi);
                             if (eps != null && eps.getAddress() != null) {
-                                existingKeys.add((eps.getAddress() + ":" + eps.getPort()).toLowerCase());
+                                if (eps.getType() == ProxySettings.Type.WEB) {
+                                    existingKeys.add(("web:" + eps.getAddress()).toLowerCase());
+                                } else {
+                                    existingKeys.add((eps.getAddress() + ":" + eps.getPort()).toLowerCase());
+                                }
                             }
                         }
                     }
                 } catch (Throwable ignored) {}
             }
 
-            List<JSONObject> toCheck = new ArrayList<JSONObject>();
+            List<JSONObject> fastCheck = new ArrayList<JSONObject>();
+            List<JSONObject> webCheck = new ArrayList<JSONObject>();
             for (int i = 0; i < len; i++) {
                 JSONObject item = arr.getJSONObject(i);
+                String type = item.optString("type", "MTProto");
                 String srv = item.optString("server", "").trim();
                 int prt = item.optInt("port", 443);
                 if (prt <= 0) prt = 443;
                 if (srv.isEmpty()) continue;
-                if (skipAdded && existingKeys.contains((srv + ":" + prt).toLowerCase())) {
-                    continue;
+                if (skipAdded) {
+                    String k = "WebProxy".equalsIgnoreCase(type)
+                            ? ("web:" + srv).toLowerCase()
+                            : (srv + ":" + prt).toLowerCase();
+                    if (existingKeys.contains(k)) {
+                        continue;
+                    }
                 }
-                toCheck.add(item);
+                if ("WebProxy".equalsIgnoreCase(type)) {
+                    if (webCheck.size() < 4) webCheck.add(item);
+                } else {
+                    fastCheck.add(item);
+                }
             }
+            List<JSONObject> toCheck = new ArrayList<JSONObject>(fastCheck.size() + webCheck.size());
+            toCheck.addAll(fastCheck);
+            toCheck.addAll(webCheck);
             if (toCheck.isEmpty()) return "";
 
-            int threads = Math.min(16, Math.max(2, toCheck.size()));
-            ExecutorService executor = Executors.newFixedThreadPool(threads);
-            CompletionService<JSONObject> cs = new ExecutorCompletionService<JSONObject>(executor);
-            final int finalTimeout = timeoutMs;
-            final java.util.concurrent.atomic.AtomicReference<JSONObject> tcpFallbackWinner = new java.util.concurrent.atomic.AtomicReference<JSONObject>(null);
+            final int effTimeout = Math.max(1500, timeoutMs);
+            final int tcpTimeout = Math.min(effTimeout, 2200);
+            final java.util.concurrent.atomic.AtomicBoolean foundWinner = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            CompletionService<JSONObject> tcpCs = new ExecutorCompletionService<JSONObject>(sTcpPool);
+            List<Future<JSONObject>> tcpFutures = new ArrayList<Future<JSONObject>>(toCheck.size());
 
             for (final JSONObject item : toCheck) {
-                cs.submit(new Callable<JSONObject>() {
+                tcpFutures.add(tcpCs.submit(new Callable<JSONObject>() {
                     @Override
                     public JSONObject call() {
+                        if (foundWinner.get()) return null;
                         try {
                             String type = item.optString("type", "MTProto");
                             String server = item.optString("server", "");
@@ -2547,54 +2566,90 @@ public class Main {
                             if (port <= 0 && "WebProxy".equalsIgnoreCase(type)) port = 443;
                             if (server.isEmpty() || port <= 0) return null;
 
-                            int tcpPing = pyCheckProxy(type, server, port, Math.min(finalTimeout, 2500));
+                            int tcpPing = pyCheckProxy(type, server, port, tcpTimeout);
                             if (tcpPing < 0) return null;
-
-                            try {
-                                JSONObject fb = new JSONObject(item.toString());
-                                fb.put("ping", tcpPing);
-                                tcpFallbackWinner.compareAndSet(null, fb);
-                            } catch (Throwable ignored) {}
 
                             String link = item.optString("link", "");
                             if (link.isEmpty()) link = item.optString("url", "");
                             ProxySettings ps = parseProxySettingsFromLink(link);
-                            int realPing = tcpPing;
-                            if (ps != null && ps.isValid()) {
-                                int nativeRes = checkProxyReal(ps, finalTimeout);
-                                if (nativeRes == -2) {
-                                    realPing = tcpPing;
-                                } else if (nativeRes < 0) {
-                                    return null;
-                                } else {
-                                    realPing = nativeRes;
-                                }
-                            }
+                            if (ps == null || !ps.isValid()) return null;
 
-                            JSONObject res = new JSONObject(item.toString());
-                            res.put("ping", realPing);
-                            return res;
+                            return item;
                         } catch (Throwable ignored) {}
                         return null;
                     }
-                });
+                }));
             }
 
+            CompletionService<JSONObject> realCs = new ExecutorCompletionService<JSONObject>(sRealPool);
+            List<Future<JSONObject>> realFutures = new ArrayList<Future<JSONObject>>();
+            int submittedReal = 0;
             JSONObject winner = null;
-            for (int i = 0; i < toCheck.size(); i++) {
-                try {
-                    Future<JSONObject> f = cs.take();
-                    JSONObject r = f.get();
-                    if (r != null) {
-                        winner = r;
-                        break;
+
+            try {
+                for (int i = 0; i < toCheck.size(); i++) {
+                    if (foundWinner.get()) break;
+                    try {
+                        Future<JSONObject> tf = tcpCs.take();
+                        final JSONObject passed = tf.get();
+                        if (passed != null) {
+                            submittedReal++;
+                            realFutures.add(realCs.submit(new Callable<JSONObject>() {
+                                @Override
+                                public JSONObject call() {
+                                    if (foundWinner.get()) return null;
+                                    try {
+                                        String link = passed.optString("link", "");
+                                        if (link.isEmpty()) link = passed.optString("url", "");
+                                        ProxySettings ps = parseProxySettingsFromLink(link);
+                                        if (ps == null || !ps.isValid()) return null;
+                                        int realPing = checkProxyReal(ps, effTimeout);
+                                        if (realPing < 0) return null;
+                                        if (foundWinner.compareAndSet(false, true)) {
+                                            JSONObject res = new JSONObject(passed.toString());
+                                            res.put("ping", realPing);
+                                            return res;
+                                        }
+                                    } catch (Throwable ignored) {}
+                                    return null;
+                                }
+                            }));
+                            Future<JSONObject> ready;
+                            while ((ready = realCs.poll()) != null) {
+                                JSONObject r = ready.get();
+                                if (r != null) {
+                                    winner = r;
+                                    break;
+                                }
+                                submittedReal--;
+                            }
+                            if (winner != null) break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                while (winner == null && submittedReal > 0) {
+                    try {
+                        Future<JSONObject> rf = realCs.take();
+                        submittedReal--;
+                        JSONObject r = rf.get();
+                        if (r != null) {
+                            winner = r;
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                        submittedReal--;
                     }
-                } catch (Throwable ignored) {}
+                }
+            } finally {
+                foundWinner.set(true);
+                for (Future<JSONObject> f : tcpFutures) {
+                    try { if (!f.isDone()) f.cancel(true); } catch (Throwable ignored) {}
+                }
+                for (Future<JSONObject> f : realFutures) {
+                    try { if (!f.isDone()) f.cancel(true); } catch (Throwable ignored) {}
+                }
             }
-            executor.shutdownNow();
-            if (winner == null) {
-                winner = tcpFallbackWinner.get();
-            }
+
             return winner != null ? winner.toString() : "";
         } catch (Throwable t) {
             Log.e(TAG, "pyBatchCheckFirstAlive error", t);
@@ -2805,6 +2860,12 @@ public class Main {
             Object curPi = null;
             try { curPi = curM.invoke(pc); } catch (Throwable ignored) {}
             final Object currentActivePi = curPi;
+            boolean proxyActive = false;
+            try { proxyActive = SharedConfig.isProxyEnabled(); } catch (Throwable ignored) {}
+            final boolean isProxyEnabledNow = proxyActive;
+            int connSt = -1;
+            try { connSt = ConnectionsManager.getInstance(UserConfig.selectedAccount).getConnectionState(); } catch (Throwable ignored) {}
+            final boolean isTgConnected = (connSt == ConnectionsManager.ConnectionStateConnected || connSt == 5);
 
             final java.util.HashSet<String> protectedKeys = new java.util.HashSet<String>();
             if (protectedKeysJson != null && !protectedKeysJson.trim().isEmpty()) {
@@ -2818,27 +2879,28 @@ public class Main {
             }
 
             final ArrayList<Object> snapshot = new ArrayList<Object>(list);
-            int threads = Math.min(snapshot.size(), 16);
-            ExecutorService pool = Executors.newFixedThreadPool(threads > 0 ? threads : 1);
-            List<Future<Boolean>> futures = new ArrayList<Future<Boolean>>();
-            final int effectiveTimeout = Math.max(3500, timeoutMs);
+            List<Future<Integer>> futures = new ArrayList<Future<Integer>>();
+            final int effectiveTimeout = Math.max(3000, timeoutMs);
+            final long nowElapsed = SystemClock.elapsedRealtime();
 
+            // Return codes: 1 = keep (alive/protected), 0 = dead after TCP/native check, -1 = failed at TCP stage
             for (final Object pi : snapshot) {
-                futures.add(pool.submit(new Callable<Boolean>() {
+                futures.add(sTcpPool.submit(new Callable<Integer>() {
                     @Override
-                    public Boolean call() {
+                    public Integer call() {
                         try {
-                            if (pi == null) return false;
-                            // NEVER delete current active proxy
-                            if (pi == currentActivePi) return true;
+                            if (pi == null) return 0;
+                            if (pi == currentActivePi && isProxyEnabledNow && (safetyNoWipe || isTgConnected)) {
+                                return 1;
+                            }
 
                             ProxySettings ps = (ProxySettings) settingsF.get(pi);
-                            if (ps == null || !ps.isValid()) return false;
+                            if (ps == null || !ps.isValid()) return 0;
 
                             String key1 = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
                             String key2 = ps.getAddress().toLowerCase();
                             if (protectedKeys.contains(key1) || protectedKeys.contains(key2)) {
-                                return true;
+                                return 1;
                             }
 
                             if (availF != null && checkingF != null && availTimeF != null) {
@@ -2846,8 +2908,9 @@ public class Main {
                                     boolean av = availF.getBoolean(pi);
                                     boolean chk = checkingF.getBoolean(pi);
                                     long avTime = availTimeF.getLong(pi);
-                                    if (!chk && avTime > 0 && !av) {
-                                        return false;
+                                    // Only trust Telegram's dead status if checked very recently (< 25s)
+                                    if (!chk && avTime > 0 && !av && (nowElapsed - avTime < 25000L)) {
+                                        return 0;
                                     }
                                 } catch (Throwable ignored) {}
                             }
@@ -2855,34 +2918,37 @@ public class Main {
                             String type = ps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (ps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
                             int port = ps.getPort() > 0 ? ps.getPort() : 443;
                             int ping = pyCheckProxy(type, ps.getAddress(), port, Math.min(effectiveTimeout, 2500));
-                            if (ping < 0) {
-                                ping = pyCheckProxy(type, ps.getAddress(), port, 2500);
-                            }
-                            if (ping < 0) return false;
+                            if (ping < 0) return -1;
                             int realPing = checkProxyReal(ps, effectiveTimeout);
-                            return realPing >= 0;
+                            return realPing >= 0 ? 1 : 0;
                         } catch (Throwable ignored) {
-                            return false;
+                            return 0;
                         }
                     }
                 }));
             }
-            pool.shutdown();
 
             int aliveCount = 0;
+            int tcpFailedCount = 0;
+            int[] states = new int[snapshot.size()];
             for (int i = 0; i < snapshot.size(); i++) {
+                int st = 0;
                 try {
-                    if (futures.get(i).get()) aliveCount++;
+                    st = futures.get(i).get();
                 } catch (Throwable ignored) {}
+                states[i] = st;
+                if (st > 0) aliveCount++;
+                else if (st < 0) tcpFailedCount++;
             }
 
             if (safetyNoWipe && snapshot.size() >= 3) {
-                if (aliveCount == 0 || (aliveCount < snapshot.size() * 0.25 && snapshot.size() >= 5)) {
+                boolean offline = (connSt == ConnectionsManager.ConnectionStateWaitingForNetwork) || (tcpFailedCount == snapshot.size());
+                if (offline) {
                     JSONObject res = new JSONObject();
                     res.put("deleted", 0);
                     res.put("kept", snapshot.size());
                     res.put("aborted", true);
-                    res.put("reason", "mass_failure");
+                    res.put("reason", "no_network");
                     return res.toString();
                 }
             }
@@ -2891,15 +2957,8 @@ public class Main {
             int kept = 0;
             for (int i = 0; i < snapshot.size(); i++) {
                 Object pi = snapshot.get(i);
-                if (pi == null || pi == currentActivePi) {
-                    kept++;
-                    continue;
-                }
-                boolean alive = false;
-                try {
-                    alive = futures.get(i).get();
-                } catch (Throwable ignored) {}
-                if (alive) {
+                if (pi == null) continue;
+                if (states[i] > 0) {
                     kept++;
                 } else {
                     toDelete.add(pi);
@@ -2908,8 +2967,7 @@ public class Main {
 
             final int[] deletedCount = new int[]{0};
             if (!toDelete.isEmpty()) {
-                final CountDownLatch delLatch = new CountDownLatch(1);
-                AndroidUtilities.runOnUIThread(new Runnable() {
+                runOnUiSync(new Runnable() {
                     @Override
                     public void run() {
                         try {
@@ -2933,16 +2991,11 @@ public class Main {
                                         removed = true;
                                     } catch (Throwable ignored) {}
                                 }
-                                if (internalList != null) {
+                                if (!removed && internalList != null) {
                                     try {
                                         if (internalList.remove(pi)) removed = true;
                                     } catch (Throwable ignored) {}
                                 }
-                                try {
-                                    if (SharedConfig.proxyList != null && SharedConfig.proxyList.remove(pi)) {
-                                        removed = true;
-                                    }
-                                } catch (Throwable ignored) {}
                                 if (removed) deletedCount[0]++;
                             }
                             try {
@@ -2956,12 +3009,9 @@ public class Main {
                             } catch (Throwable ignored) {}
                         } catch (Throwable t) {
                             Log.e(TAG, "pyRemoveDeadProxies UI delete error", t);
-                        } finally {
-                            delLatch.countDown();
                         }
                     }
-                });
-                delLatch.await(10000L, TimeUnit.MILLISECONDS);
+                }, 10000L);
             }
             JSONObject res = new JSONObject();
             res.put("deleted", deletedCount[0]);
@@ -3010,14 +3060,13 @@ public class Main {
             final Object currentActivePi = curPi;
 
             final ArrayList<Object> snapshot = new ArrayList<Object>(list);
-            int threads = Math.min(snapshot.size(), 16);
-            ExecutorService pool = Executors.newFixedThreadPool(threads > 0 ? threads : 1);
             final Class<?> piClass = Class.forName("org.telegram.messenger.SharedConfig$ProxyInfo");
             final Field settingsF = piClass.getField("settings");
             final Field availF = piClass.getField("available");
             final Field availTimeF = piClass.getField("availableCheckTime");
             final Field pingF = piClass.getField("ping");
             final int effectiveTimeout = Math.max(3500, timeoutMs);
+            final long nowElapsed = SystemClock.elapsedRealtime();
 
             final class TestedProxy {
                 Object pi;
@@ -3027,7 +3076,7 @@ public class Main {
 
             List<Future<TestedProxy>> futures = new ArrayList<Future<TestedProxy>>();
             for (final Object pi : snapshot) {
-                futures.add(pool.submit(new Callable<TestedProxy>() {
+                futures.add(sTcpPool.submit(new Callable<TestedProxy>() {
                     @Override
                     public TestedProxy call() {
                         try {
@@ -3041,38 +3090,33 @@ public class Main {
                                 boolean av = availF.getBoolean(pi);
                                 long avTime = availTimeF.getLong(pi);
                                 long p = pingF.getLong(pi);
-                                if (av && avTime > 0 && (SystemClock.elapsedRealtime() - avTime < 1800000)) {
+                                if (av && avTime > 0 && (nowElapsed - avTime < 20000L)) {
                                     return new TestedProxy(pi, (int) Math.max(1, p));
                                 }
                             } catch (Throwable ignored) {}
 
                             String type = ps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (ps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
                             int port = ps.getPort() > 0 ? ps.getPort() : 443;
-                            int ping = pyCheckProxy(type, ps.getAddress(), port, Math.min(effectiveTimeout, 1500));
-                            if (ping < 0) {
-                                ping = pyCheckProxy(type, ps.getAddress(), port, 2000);
-                            }
-                            if (ping >= 0) {
-                                ping = checkProxyReal(ps, effectiveTimeout);
-                            }
-                            return new TestedProxy(pi, ping);
+                            int ping = pyCheckProxy(type, ps.getAddress(), port, Math.min(effectiveTimeout, 2000));
+                            if (ping < 0) return new TestedProxy(pi, -1);
+                            int realPing = checkProxyReal(ps, effectiveTimeout);
+                            return new TestedProxy(pi, realPing);
                         } catch (Throwable ignored) {
                             return new TestedProxy(pi, -1);
                         }
                     }
                 }));
             }
-            pool.shutdown();
 
             List<TestedProxy> aliveList = new ArrayList<TestedProxy>();
-            List<Object> deadList = new ArrayList<Object>();
+            final List<Object> toDelete = new ArrayList<Object>();
             for (Future<TestedProxy> f : futures) {
                 try {
                     TestedProxy tp = f.get();
                     if (tp != null && tp.pi != null && tp.ping >= 0) {
                         aliveList.add(tp);
                     } else if (tp != null && tp.pi != null && tp.pi != currentActivePi) {
-                        deadList.add(tp.pi);
+                        toDelete.add(tp.pi);
                     }
                 } catch (Throwable ignored) {}
             }
@@ -3092,36 +3136,52 @@ public class Main {
                 return res.toString();
             }
 
-            Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
-            int deleted = 0;
-            for (Object d : deadList) {
-                if (d == currentActivePi) continue;
-                delM.invoke(pc, d);
-                deleted++;
-            }
-
             int kept = 0;
             for (int i = 0; i < aliveList.size(); i++) {
                 TestedProxy tp = aliveList.get(i);
                 if (i < keepCount || tp.pi == currentActivePi) {
                     kept++;
                 } else {
-                    delM.invoke(pc, tp.pi);
-                    deleted++;
+                    toDelete.add(tp.pi);
                 }
             }
 
-            try {
-                Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
-                syncM.setAccessible(true);
-                syncM.invoke(pc);
-            } catch (Throwable ignored) {}
-            pc.saveProxyList();
-            try {
-                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-            } catch (Throwable ignored) {}
+            final int[] deletedCount = new int[]{0};
+            if (!toDelete.isEmpty()) {
+                final CountDownLatch delLatch = new CountDownLatch(1);
+                AndroidUtilities.runOnUIThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Method delM = ProxyController.class.getMethod("deleteProxy", piClass);
+                            for (int i = 0; i < toDelete.size(); i++) {
+                                Object d = toDelete.get(i);
+                                if (d == null || d == currentActivePi) continue;
+                                try {
+                                    delM.invoke(pc, d);
+                                    deletedCount[0]++;
+                                } catch (Throwable ignored) {}
+                            }
+                            try {
+                                Method syncM = ProxyController.class.getDeclaredMethod("syncProxyList");
+                                syncM.setAccessible(true);
+                                syncM.invoke(pc);
+                            } catch (Throwable ignored) {}
+                            pc.saveProxyList();
+                            try {
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            } catch (Throwable ignored) {}
+                        } catch (Throwable t) {
+                            Log.e(TAG, "pyKeepTopProxies UI delete error", t);
+                        } finally {
+                            delLatch.countDown();
+                        }
+                    }
+                });
+                delLatch.await(10000L, TimeUnit.MILLISECONDS);
+            }
             JSONObject res = new JSONObject();
-            res.put("deleted", deleted);
+            res.put("deleted", deletedCount[0]);
             res.put("kept", kept);
             return res.toString();
         } catch (Throwable t) {

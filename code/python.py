@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import json
 import os
@@ -8,7 +9,7 @@ import urllib.parse
 import zlib
 
 from java import cast, dynamic_proxy, jclass, jint, jlong
-from java.lang import Long, Runnable, String
+from java.lang import Boolean as JBoolean, Integer as JInteger, Long as JLong, Runnable, String as JString
 from java.util import ArrayList, Locale
 
 from org.telegram.messenger import (
@@ -35,7 +36,7 @@ __id__ = "proxy_manager"
 __name__ = "Proxy Manager"
 __description__ = "Поиск и проверка рабочих MTProto, WebProxy и SOCKS5 прокси из каналов Telegram."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.0.72"
+__version__ = "1.0.79"
 __icon__ = "MaxExteraPluginsStickers/35"
 __min_version__ = "12.10.6"
 
@@ -301,6 +302,10 @@ def _resolve_single_host(host):
     if not host:
         return ("Unknown", "", "")
     h = host.strip().lower()
+    if "/" in h:
+        h = h.split("/", 1)[0]
+    if not h:
+        return ("Unknown", "", "")
     if h in _GEO_CACHE:
         return _GEO_CACHE[h]
 
@@ -327,7 +332,7 @@ def _resolve_single_host(host):
                 f"https://api.country.is/{ip}",
                 headers={"User-Agent": "Mozilla/5.0"}
             )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
                 geo = json.loads(resp.read().decode("utf-8"))
                 code = geo.get("country", "").strip().upper()
                 if code and len(code) == 2 and code != "ZZ":
@@ -345,7 +350,7 @@ def _resolve_single_host(host):
                 f"https://freeipapi.com/api/json/{ip}",
                 headers={"User-Agent": "Mozilla/5.0"}
             )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
                 geo = json.loads(resp.read().decode("utf-8"))
                 code = geo.get("countryCode", "").strip().upper()
                 if code and len(code) == 2:
@@ -370,32 +375,33 @@ def _enrich_proxies_with_country(proxies):
     if not proxies:
         return
     import concurrent.futures
-    hosts_to_resolve = []
+    hosts_map = {}
     for p in proxies:
         h = (p.get("server") or "").strip().lower()
+        if "/" in h:
+            h = h.split("/", 1)[0]
         if h and (not p.get("country") or p.get("country") == "Unknown"):
-            hosts_to_resolve.append((p, h))
+            hosts_map.setdefault(h, []).append(p)
 
-    if not hosts_to_resolve:
+    if not hosts_map:
         for p in proxies:
             c_code = p.get("country_code", "")
             if c_code and not p.get("flag"):
                 p["flag"] = _get_flag_emoji(c_code)
         return
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        futures = {ex.submit(_resolve_single_host, h): p for p, h in hosts_to_resolve}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(hosts_map)))) as ex:
+        futures = {ex.submit(_resolve_single_host, h): p_list for h, p_list in hosts_map.items()}
         for fut in concurrent.futures.as_completed(futures):
-            p = futures[fut]
+            p_list = futures[fut]
             try:
                 name, code, flag = fut.result()
+            except Exception:
+                name, code, flag = ("Unknown", "", "")
+            for p in p_list:
                 p["country"] = name
                 p["country_code"] = code
                 p["flag"] = flag
-            except Exception:
-                p["country"] = "Unknown"
-                p["country_code"] = ""
-                p["flag"] = ""
 
 
 def _iter_java_list(java_list):
@@ -1406,6 +1412,38 @@ class L:
             "ru": "Сохранено",
             "en": "Saved",
         },
+        "offline_harvest_title": {
+            "ru": "Собирать прокси про запас",
+            "en": "Harvest Proxies for Offline",
+        },
+        "offline_harvest_sub": {
+            "ru": "Собирать со всех каналов и хранить в плагине, даже при выключенном прокси в ТГ",
+            "en": "Collect from all channels and store in plugin, even when TG proxy is OFF",
+        },
+        "offline_vault_title": {
+            "ru": "Офлайн-запас плагина ({0})",
+            "en": "Plugin Offline Reserve ({0})",
+        },
+        "offline_vault_sub": {
+            "ru": "Проверенных: {0} • из постов: {1} • нажмите для действий",
+            "en": "Verified: {0} • raw from posts: {1} • tap for options",
+        },
+        "offline_harvest_started": {
+            "ru": "Собираю прокси со всех каналов в базу плагина...",
+            "en": "Harvesting proxies from all channels into plugin reserve...",
+        },
+        "offline_harvest_done": {
+            "ru": "Офлайн-запас обновлён: {0} пров. / {1} из постов",
+            "en": "Offline reserve updated: {0} verified / {1} raw",
+        },
+        "offline_harvest_no_conn": {
+            "ru": "Нет связи с Telegram — включите VPN или рабочий прокси для сбора с каналов",
+            "en": "No Telegram connection — enable VPN or working proxy to harvest channels",
+        },
+        "offline_vault_empty": {
+            "ru": "Офлайн-запас плагина пуст. Соберите прокси при наличии связи.",
+            "en": "Offline reserve is empty. Harvest while connected first.",
+        },
     }
 
     @classmethod
@@ -1438,6 +1476,7 @@ class Dex:
         self._class_name = entry_class_name
         self._class = None
         self._loaded = False
+        self._method_cache = {}
 
     @property
     def loaded(self):
@@ -1445,19 +1484,26 @@ class Dex:
 
     def extract_and_load(self, script_path):
         try:
-            with open(script_path, "r", encoding="utf-8") as f:
-                content = f.read()
+            clean_b64 = ""
+            mem_payload = globals().get("_DEX_PAYLOAD")
+            if mem_payload:
+                clean_b64 = str(mem_payload).strip()
+            else:
+                with open(script_path, "r", encoding="utf-8") as f:
+                    content = f.read()
 
-            if ("# " + DEX_BEGIN) not in content or ("# " + DEX_END) not in content:
-                return False
-
-            body = content.split("# " + DEX_BEGIN, 1)[1].split("# " + DEX_END, 1)[0]
-            clean_b64 = "".join(
-                line.strip()[1:].strip()
-                for line in body.splitlines()
-                if line.strip().startswith("#")
-            )
+                if ("# " + DEX_BEGIN) in content and ("# " + DEX_END) in content:
+                    body = content.split("# " + DEX_BEGIN, 1)[1].split("# " + DEX_END, 1)[0]
+                    if "_DEX_PAYLOAD" in body:
+                        clean_b64 = "".join(re.findall(r'"([A-Za-z0-9+/=]+)"', body))
+                    if not clean_b64:
+                        clean_b64 = "".join(
+                            line.strip()[1:].strip()
+                            for line in body.splitlines()
+                            if line.strip().startswith("#")
+                        )
             if not clean_b64:
+                log("Dex extract_and_load: payload is empty")
                 return False
 
             compressed = base64.b64decode(clean_b64)
@@ -1472,6 +1518,7 @@ class Dex:
             loader = InMemoryDexClassLoader(bb, p_loader)
 
             self._class = loader.loadClass(self._class_name)
+            self._method_cache = {}
             try:
                 m_load = self._class.getMethod("load")
                 m_load.invoke(None)
@@ -1492,6 +1539,7 @@ class Dex:
             m_unload.invoke(None)
         except Exception:
             pass
+        self._method_cache.clear()
         self._class = None
         self._loaded = False
 
@@ -1499,23 +1547,31 @@ class Dex:
         if not self._loaded or not self._class:
             return None
         try:
-            for m in self._class.getMethods():
-                if m.getName() == method_name and len(m.getParameterTypes()) == len(args):
-                    param_types = m.getParameterTypes()
-                    coerced = []
-                    for pt, a in zip(param_types, args):
-                        pt_name = pt.getName()
-                        if pt_name in ("int", "java.lang.Integer"):
-                            coerced.append(jint(_to_int(a)))
-                        elif pt_name in ("long", "java.lang.Long"):
-                            coerced.append(jlong(_to_int(a)))
-                        elif pt_name in ("boolean", "java.lang.Boolean"):
-                            coerced.append(bool(a))
-                        elif pt_name == "java.lang.String":
-                            coerced.append(str(a) if a is not None else None)
-                        else:
-                            coerced.append(a)
-                    return m.invoke(None, *coerced)
+            key = (method_name, len(args))
+            entry = self._method_cache.get(key)
+            if entry is None:
+                for m in self._class.getMethods():
+                    if m.getName() == method_name and len(m.getParameterTypes()) == len(args):
+                        pt_names = tuple(str(pt.getName()) for pt in m.getParameterTypes())
+                        entry = (m, pt_names)
+                        self._method_cache[key] = entry
+                        break
+            if entry is None:
+                return None
+            m, pt_names = entry
+            coerced = []
+            for pt_name, a in zip(pt_names, args):
+                if pt_name in ("int", "java.lang.Integer"):
+                    coerced.append(JInteger(_to_int(a)))
+                elif pt_name in ("long", "java.lang.Long"):
+                    coerced.append(JLong(_to_int(a)))
+                elif pt_name in ("boolean", "java.lang.Boolean"):
+                    coerced.append(JBoolean(bool(a)))
+                elif pt_name == "java.lang.String":
+                    coerced.append(JString(str(a)) if a is not None else None)
+                else:
+                    coerced.append(a)
+            return m.invoke(None, *coerced)
         except Exception as e:
             log(f"Dex.call({method_name}) error: {e}")
         return None
@@ -1550,10 +1606,21 @@ def _send_sync_request(req, timeout=12.0):
     return res_box[0], res_box[1]
 
 
+def _is_fake_tls_secret(secret):
+    s = str(secret or "").strip()
+    if not s:
+        return False
+    sl = s.lower()
+    if all(c in "0123456789abcdef" for c in sl):
+        return sl.startswith("ee") and len(sl) > 34
+    return len(s) >= 24 and s[0] == "7" and s[1] in "ghijklmnopqrstuv"
+
+
 def _parse_proxy_link(raw_url):
     if not raw_url:
         return None
-    raw = str(raw_url).strip().strip("'\"<>`()")
+    raw = re.sub(r"[\u200b-\u200f\ufeff]", "", str(raw_url))
+    raw = raw.strip().replace("&amp;", "&").strip("'\"<>`()[]{}.,;!?\u00bb\u201d\u2019")
     try:
         if raw.lower().startswith(("socks5://", "socks://")):
             parsed = urllib.parse.urlsplit(raw)
@@ -1575,6 +1642,7 @@ def _parse_proxy_link(raw_url):
                     "pass": pwd,
                     "secret": "",
                     "url": tg_url,
+                    "link": tg_url,
                 }
             return None
 
@@ -1585,7 +1653,7 @@ def _parse_proxy_link(raw_url):
             norm = "tg://socks" + norm[8:]
         elif norm.lower().startswith("tg:webproxy"):
             norm = "tg://webproxy" + norm[11:]
-        elif norm.lower().startswith(("t.me/", "telegram.me/")):
+        elif norm.lower().startswith(("t.me/", "telegram.me/", "telegram.dog/")):
             norm = "https://" + norm
 
         parsed = urllib.parse.urlsplit(norm)
@@ -1593,9 +1661,10 @@ def _parse_proxy_link(raw_url):
         netloc = parsed.netloc.lower()
         query = urllib.parse.parse_qs(parsed.query)
 
-        server = query.get("server", [None])[0] or query.get("host", [None])[0]
-        port_s = query.get("port", [None])[0]
-        secret = query.get("secret", [""])[0]
+        server = (query.get("server", [None])[0] or query.get("host", [None])[0] or "").strip()
+        port_s = (query.get("port", [None])[0] or "").strip()
+        # Preserve '+' in base64 secrets (parse_qs decodes '+' as space)
+        secret = (query.get("secret", [""])[0] or "").strip().replace(" ", "+")
         user = query.get("user", [""])[0]
         pwd = query.get("pass", [""])[0]
 
@@ -1615,16 +1684,18 @@ def _parse_proxy_link(raw_url):
             else:
                 port = None
 
-        if port is None or port <= 0:
+        if port is None or port <= 0 or port > 65535:
             return None
 
         if is_webproxy:
+            srv_enc = urllib.parse.quote(server, safe="/")
+            sec_enc = urllib.parse.quote(secret, safe="-_")
             if raw.lower().startswith("http"):
-                tg_url = f"https://t.me/webproxy?server={server}&secret={secret}"
+                tg_url = f"https://t.me/webproxy?server={srv_enc}&secret={sec_enc}"
                 if port != 443:
                     tg_url += f"&port={port}"
             else:
-                tg_url = f"tg://webproxy?server={server}&secret={secret}"
+                tg_url = f"tg://webproxy?server={srv_enc}&secret={sec_enc}"
                 if port != 443:
                     tg_url += f"&port={port}"
             return {
@@ -1640,7 +1711,10 @@ def _parse_proxy_link(raw_url):
 
         is_mtproto = bool(secret) or ("proxy" in path) or (netloc == "proxy")
         if is_mtproto:
-            tg_url = f"tg://proxy?server={server}&port={port}&secret={secret}"
+            if not secret:
+                return None
+            sec_enc = urllib.parse.quote(secret, safe="-_")
+            tg_url = f"tg://proxy?server={server}&port={port}&secret={sec_enc}"
             return {
                 "type": "MTProto",
                 "server": server,
@@ -1671,8 +1745,24 @@ def _parse_proxy_link(raw_url):
         return None
 
 
+_PROXY_URL_RE = re.compile(
+    r"(?:(?:https?://)?(?:t\.me/|telegram\.me/|telegram\.dog/)|tg://|tg:)(?:proxy|socks|webproxy)/?\?[^\s\"\'<>`()]+",
+    re.IGNORECASE,
+)
+
+
 def _extract_proxy_candidates_from_message(msg):
     candidates = []
+    seen = set()
+
+    def _add_cand(p):
+        if not p:
+            return
+        k = (p["type"], p["server"].lower(), p["port"], p["secret"])
+        if k not in seen:
+            seen.add(k)
+            candidates.append(p)
+
     text = getattr(msg, "message", None) or ""
 
     reply_markup = getattr(msg, "reply_markup", None)
@@ -1689,43 +1779,64 @@ def _extract_proxy_candidates_from_message(msg):
                             if b_type:
                                 b_url = getattr(b_type, "url", None)
                         if b_url:
-                            p = _parse_proxy_link(b_url)
-                            if p:
-                                candidates.append(p)
+                            _add_cand(_parse_proxy_link(b_url))
+
+    media = getattr(msg, "media", None)
+    if media is not None:
+        wp = getattr(media, "webpage", None)
+        if wp is not None:
+            wp_url = getattr(wp, "url", None)
+            if wp_url:
+                _add_cand(_parse_proxy_link(wp_url))
 
     entities = getattr(msg, "entities", None)
     if entities is not None:
         for ent in _iter_java_list(entities):
             ent_url = getattr(ent, "url", None)
             if ent_url:
-                p = _parse_proxy_link(ent_url)
-                if p:
-                    candidates.append(p)
+                _add_cand(_parse_proxy_link(ent_url))
             cls_name = getattr(getattr(ent, "__class__", None), "__name__", "")
             if ("messageEntityUrl" in cls_name or "messageEntityTextUrl" in cls_name) and text:
                 offset = getattr(ent, "offset", 0)
                 length = getattr(ent, "length", 0)
                 if length > 0 and offset >= 0 and (offset + length) <= len(text):
-                    p = _parse_proxy_link(text[offset : offset + length])
-                    if p:
-                        candidates.append(p)
+                    _add_cand(_parse_proxy_link(text[offset : offset + length]))
 
     if text:
-        matches = re.finditer(
-            r"(?:(?:https?://)?(?:t\.me/|telegram\.me/)|tg://|tg:)(?:proxy|socks|webproxy)\?[^\s\"\'<>`()]+",
-            text,
-            re.IGNORECASE,
-        )
-        for m in matches:
-            p = _parse_proxy_link(m.group(0))
-            if p:
-                candidates.append(p)
+        clean_text = text.replace("&amp;", "&")
+        for m in _PROXY_URL_RE.finditer(clean_text):
+            _add_cand(_parse_proxy_link(m.group(0)))
 
-        socks_matches = re.finditer(r"socks5?://[^\s\"\'<>`()]+", text, re.IGNORECASE)
+        socks_matches = re.finditer(r"socks5?://[^\s\"\'<>`()]+", clean_text, re.IGNORECASE)
         for m in socks_matches:
-            p = _parse_proxy_link(m.group(0))
-            if p:
-                candidates.append(p)
+            _add_cand(_parse_proxy_link(m.group(0)))
+
+        for line in clean_text.splitlines():
+            ln = line.strip()
+            if not ln or "://" in ln or " " in ln:
+                continue
+            parts = ln.split(":")
+            if len(parts) == 3:
+                srv = parts[0].strip()
+                prt_s = parts[1].strip()
+                sec = parts[2].strip()
+                if "." in srv and prt_s.isdigit() and len(sec) >= 16:
+                    prt = int(prt_s)
+                    if 1 <= prt <= 65535 and (
+                        all(ch in "0123456789abcdefABCDEF" for ch in sec)
+                        or (len(sec) >= 24 and sec[0] == "7")
+                    ):
+                        tg_url = f"tg://proxy?server={srv}&port={prt}&secret={urllib.parse.quote(sec, safe='-_')}"
+                        _add_cand({
+                            "type": "MTProto",
+                            "server": srv,
+                            "port": prt,
+                            "secret": sec,
+                            "user": "",
+                            "pass": "",
+                            "url": tg_url,
+                            "link": tg_url,
+                        })
 
     return candidates
 
@@ -1733,18 +1844,14 @@ def _extract_proxy_candidates_from_message(msg):
 def _extract_proxies_from_raw_text(text):
     if not text:
         return []
+    text = text.replace("&amp;", "&")
     candidates = []
     seen = set()
 
-    matches = re.finditer(
-        r"(?:(?:https?://)?(?:t\.me/|telegram\.me/)|tg://|tg:)(?:proxy|socks|webproxy)\?[^\s\"\'<>`()]+",
-        text,
-        re.IGNORECASE,
-    )
-    for m in matches:
+    for m in _PROXY_URL_RE.finditer(text):
         p = _parse_proxy_link(m.group(0))
         if p:
-            k = (p["server"].lower(), p["port"], p["secret"])
+            k = (p["type"], p["server"].lower(), p["port"], p["secret"])
             if k not in seen:
                 seen.add(k)
                 candidates.append(p)
@@ -1753,7 +1860,7 @@ def _extract_proxies_from_raw_text(text):
     for m in socks_matches:
         p = _parse_proxy_link(m.group(0))
         if p:
-            k = (p["server"].lower(), p["port"], p["secret"])
+            k = (p["type"], p["server"].lower(), p["port"], p["secret"])
             if k not in seen:
                 seen.add(k)
                 candidates.append(p)
@@ -1768,7 +1875,7 @@ def _extract_proxies_from_raw_text(text):
         if len(parts) >= 2:
             srv = parts[0].strip()
             prt_str = parts[1].strip()
-            if not prt_str.isdigit():
+            if not srv or not prt_str.isdigit():
                 continue
             prt = int(prt_str)
             if not (1 <= prt <= 65535):
@@ -1776,9 +1883,10 @@ def _extract_proxies_from_raw_text(text):
 
             if len(parts) == 3:
                 sec = parts[2].strip()
-                k = (srv.lower(), prt, sec)
+                k = ("MTProto", srv.lower(), prt, sec)
                 if k not in seen:
                     seen.add(k)
+                    tg_url = f"tg://proxy?server={srv}&port={prt}&secret={urllib.parse.quote(sec, safe='-_')}"
                     candidates.append({
                         "type": "MTProto",
                         "server": srv,
@@ -1786,14 +1894,16 @@ def _extract_proxies_from_raw_text(text):
                         "secret": sec,
                         "user": "",
                         "pass": "",
-                        "url": f"tg://proxy?server={srv}&port={prt}&secret={sec}",
+                        "url": tg_url,
+                        "link": tg_url,
                     })
             elif len(parts) == 4:
                 u = parts[2].strip()
                 pwd = parts[3].strip()
-                k = (srv.lower(), prt, "")
+                k = ("SOCKS5", srv.lower(), prt, "")
                 if k not in seen:
                     seen.add(k)
+                    tg_url = f"tg://socks?server={srv}&port={prt}&user={urllib.parse.quote(u)}&pass={urllib.parse.quote(pwd)}"
                     candidates.append({
                         "type": "SOCKS5",
                         "server": srv,
@@ -1801,12 +1911,14 @@ def _extract_proxies_from_raw_text(text):
                         "secret": "",
                         "user": u,
                         "pass": pwd,
-                        "url": f"tg://socks?server={srv}&port={prt}&user={urllib.parse.quote(u)}&pass={urllib.parse.quote(pwd)}",
+                        "url": tg_url,
+                        "link": tg_url,
                     })
             elif len(parts) == 2:
-                k = (srv.lower(), prt, "")
+                k = ("SOCKS5", srv.lower(), prt, "")
                 if k not in seen:
                     seen.add(k)
+                    tg_url = f"tg://socks?server={srv}&port={prt}"
                     candidates.append({
                         "type": "SOCKS5",
                         "server": srv,
@@ -1814,7 +1926,8 @@ def _extract_proxies_from_raw_text(text):
                         "secret": "",
                         "user": "",
                         "pass": "",
-                        "url": f"tg://socks?server={srv}&port={prt}",
+                        "url": tg_url,
+                        "link": tg_url,
                     })
 
     return candidates
@@ -1998,11 +2111,13 @@ def _python_batch_check(candidates_list, timeout_ms=3000):
     import socket as _sock
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    timeout_sec = max(2.5, float(timeout_ms) / 1000.0)
+    timeout_sec = max(2.0, float(timeout_ms) / 1000.0)
 
     def _check_one(item):
         try:
             srv = str(item.get("server") or "").strip()
+            if "/" in srv:
+                srv = srv.split("/", 1)[0]
             prt = int(item.get("port") or 0)
             ptype = str(item.get("type") or "MTProto")
             if prt <= 0 and ptype.lower() == "webproxy":
@@ -2014,9 +2129,9 @@ def _python_batch_check(candidates_list, timeout_ms=3000):
             try:
                 s.settimeout(timeout_sec)
                 if ptype.upper() == "SOCKS5":
-                    s.sendall(b"\x05\x01\x00")
+                    s.sendall(b"\x05\x02\x00\x02")
                     resp = s.recv(2)
-                    if len(resp) < 2 or resp[0] != 5:
+                    if len(resp) < 2 or resp[0] != 5 or resp[1] == 0xFF:
                         return None
                 ping = max(1, int((time.time() - t0) * 1000))
                 out = dict(item)
@@ -2033,7 +2148,7 @@ def _python_batch_check(candidates_list, timeout_ms=3000):
     alive = []
     if not candidates_list:
         return alive
-    workers = min(16, max(2, len(candidates_list)))
+    workers = min(32, max(2, len(candidates_list)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_check_one, item) for item in candidates_list]
         for f in as_completed(futs):
@@ -2048,16 +2163,22 @@ def _python_batch_check(candidates_list, timeout_ms=3000):
 
 
 def _batch_check_candidates(candidates_list, timeout_ms=3000):
+    if not candidates_list:
+        return []
+    if not dex.loaded:
+        dex.extract_and_load(__file__)
     if dex.loaded:
         try:
             res_str = dex.call("pyBatchCheck", json.dumps(candidates_list), timeout_ms)
-            if res_str:
+            if res_str is not None:
                 parsed = json.loads(str(res_str))
-                if parsed:
+                if isinstance(parsed, list):
                     return parsed
         except Exception as e:
             log(f"dex pyBatchCheck error: {e}")
-    return _python_batch_check(candidates_list, timeout_ms=timeout_ms)
+    else:
+        log("dex not loaded in _batch_check_candidates")
+    return []
 
 
 class AuthorChannelHelper:
@@ -2125,12 +2246,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -2155,19 +2291,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -2190,30 +2335,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -2269,7 +2418,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -2332,25 +2481,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -2431,26 +2562,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -2464,7 +2577,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -2479,7 +2593,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -2494,11 +2608,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -2506,7 +2621,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -2518,7 +2632,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -2559,7 +2676,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -2621,11 +2738,20 @@ class Plugin(BasePlugin):
         self._loading_dialog = None
         self._loading_builder = None
         self._progress = 0
+        self._stop_event = threading.Event()
+        self._geo_executor = None
 
     def on_plugin_load(self):
+        self._stop_event = threading.Event()
+        self._geo_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="PM-GeoIP")
         if hasattr(self, "_channel_helper"):
             self._channel_helper.on_load()
         dex.extract_and_load(__file__)
+        if int(self.get_setting("cache_migrated_ver", 0) or 0) < 75:
+            # Clear potentially poisoned dead cache / strikes from earlier builds where DEX failed to load
+            self.set_setting("dead_proxy_cache", "{}")
+            self.set_setting("proxy_strikes", "{}")
+            self.set_setting("cache_migrated_ver", 75)
         self._load_saved_results()
         self._preload_remote_configs()
 
@@ -2768,7 +2894,7 @@ class Plugin(BasePlugin):
                     search_item = existing_search if existing_search is not None else menu.addItem(8898, search_icon)
                     if search_item is not None:
                         search_item.setContentDescription(_search_title())
-                        search_item.setOnClickListener(OnClickListener(lambda _v: threading.Thread(target=plugin._quick_search_and_connect, daemon=True).start()))
+                        search_item.setOnClickListener(OnClickListener(lambda _v: plugin._quick_search_and_connect()))
                         added_any = True
                 except Exception as e:
                     plugin.log(f"menu search item err: {e}")
@@ -2866,7 +2992,7 @@ class Plugin(BasePlugin):
 
                                     b_search = _make_pill(
                                         "Поиск прокси" if _is_ru() else "Find Proxy",
-                                        lambda: threading.Thread(target=plugin._quick_search_and_connect, daemon=True).start(),
+                                        lambda: plugin._quick_search_and_connect(),
                                         Theme.getColor(Theme.key_featuredStickers_addButton),
                                         Theme.getColor(Theme.key_featuredStickers_buttonText),
                                     )
@@ -2964,14 +3090,31 @@ class Plugin(BasePlugin):
             self.log(f"_hook_proxy_list_activity error: {e}")
 
     def on_plugin_unload(self):
+        if hasattr(self, "_stop_event") and self._stop_event is not None:
+            self._stop_event.set()
         if hasattr(self, "_channel_helper"):
             self._channel_helper.on_unload()
+        try:
+            self.remove_menu_item("proxy_from_message")
+        except Exception:
+            pass
         self._periodic_worker_started = False
         self._unregister_realtime_observer()
         self._stop_media_watchdog()
+        if getattr(self, "_geo_executor", None) is not None:
+            try:
+                self._geo_executor.shutdown(wait=False)
+            except Exception:
+                pass
+            self._geo_executor = None
         dex.unload()
 
     def on_app_event(self, event_type):
+        if hasattr(self, "_channel_helper"):
+            try:
+                self._channel_helper.on_event(event_type)
+            except Exception:
+                pass
         try:
             from base_plugin import AppEvent
             if event_type == AppEvent.RESUME:
@@ -3076,11 +3219,11 @@ class Plugin(BasePlugin):
         self._save_strikes_map(strikes)
         return False
 
-    def _filter_candidates_dead_and_host(self, candidates):
+    def _filter_candidates_dead_and_host(self, candidates, apply_host_limit=False):
         if not candidates:
             return []
         dead_cache = self._get_dead_cache()
-        max_per_host = int(self.get_setting("max_per_host", 2))
+        max_per_host = int(self.get_setting("max_per_host", 2)) if apply_host_limit else 0
         host_counts = {}
         out = []
         for c in candidates:
@@ -3097,6 +3240,24 @@ class Plugin(BasePlugin):
             out.append(c)
         return out
 
+    def _limit_proxies_per_host(self, proxies):
+        if not proxies:
+            return []
+        max_per_host = int(self.get_setting("max_per_host", 2))
+        if max_per_host <= 0:
+            return list(proxies)
+        host_counts = {}
+        out = []
+        for c in proxies:
+            srv = str(c.get("server") or "").strip().lower()
+            if srv:
+                cnt = host_counts.get(srv, 0)
+                if cnt >= max_per_host:
+                    continue
+                host_counts[srv] = cnt + 1
+            out.append(c)
+        return out
+
     def _deduplicate_tg_proxies(self, show_toast=True):
         removed = 0
         try:
@@ -3106,7 +3267,7 @@ class Plugin(BasePlugin):
             plist = pc.getProxyList()
             if plist is None or plist.size() <= 1:
                 if show_toast:
-                    BulletinHelper.show_info("Дубликаты не найдены")
+                    run_on_ui_thread(lambda: BulletinHelper.show_info("Дубликаты не найдены"))
                 return 0
             cur = pc.getCurrentProxy()
             seen = set()
@@ -3129,20 +3290,37 @@ class Plugin(BasePlugin):
                     to_del.append(pi)
                 else:
                     seen.add(k)
-            for pi in to_del:
-                try:
-                    pc.deleteProxy(pi)
-                    removed += 1
-                except Exception:
-                    pass
-            if removed > 0:
-                pc.saveProxyList()
-                try:
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
-                except Exception:
-                    pass
+            if to_del:
+                done_ev = threading.Event()
+                removed_box = [0]
+
+                def _do_del():
+                    try:
+                        for pi in to_del:
+                            try:
+                                pc.deleteProxy(pi)
+                                removed_box[0] += 1
+                            except Exception:
+                                pass
+                        if removed_box[0] > 0:
+                            pc.saveProxyList()
+                            try:
+                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+                            except Exception:
+                                pass
+                    finally:
+                        done_ev.set()
+
+                from android.os import Looper
+                if Looper.myLooper() == Looper.getMainLooper():
+                    _do_del()
+                else:
+                    run_on_ui_thread(_do_del)
+                    done_ev.wait(timeout=5.0)
+                removed = removed_box[0]
             if show_toast:
-                BulletinHelper.show_success(f"Удалено дубликатов: {removed}" if removed > 0 else "Дубликаты не найдены")
+                cnt_r = removed
+                run_on_ui_thread(lambda: BulletinHelper.show_success(f"Удалено дубликатов: {cnt_r}" if cnt_r > 0 else "Дубликаты не найдены"))
         except Exception as e:
             self.log(f"deduplicate error: {e}")
         return removed
@@ -3171,40 +3349,54 @@ class Plugin(BasePlugin):
 
             items.sort(key=_sort_key)
 
-            updated = False
-            try:
-                f = pc.getClass().getDeclaredField("proxyList")
-                f.setAccessible(True)
-                internal_list = f.get(pc)
-                if internal_list is not None:
-                    internal_list.clear()
-                    for pi in items:
-                        internal_list.add(pi)
-                    updated = True
-            except Exception:
-                pass
-            try:
-                if SharedConfig.proxyList is not None:
-                    SharedConfig.proxyList.clear()
-                    for pi in items:
-                        SharedConfig.proxyList.add(pi)
-                    updated = True
-            except Exception:
-                pass
-            if updated:
+            updated_box = [False]
+            done_ev = threading.Event()
+
+            def _apply_sort():
                 try:
-                    sync_m = pc.getClass().getDeclaredMethod("syncProxyList")
-                    sync_m.setAccessible(True)
-                    sync_m.invoke(pc)
-                except Exception:
-                    pass
-                pc.saveProxyList()
-                try:
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
-                except Exception:
-                    pass
-                if not silent:
-                    run_on_ui_thread(lambda: BulletinHelper.show_success("Прокси отсортированы по пингу"))
+                    try:
+                        f = pc.getClass().getDeclaredField("proxyList")
+                        f.setAccessible(True)
+                        internal_list = f.get(pc)
+                        if internal_list is not None:
+                            internal_list.clear()
+                            for pi in items:
+                                internal_list.add(pi)
+                            updated_box[0] = True
+                    except Exception:
+                        pass
+                    try:
+                        if SharedConfig.proxyList is not None:
+                            SharedConfig.proxyList.clear()
+                            for pi in items:
+                                SharedConfig.proxyList.add(pi)
+                            updated_box[0] = True
+                    except Exception:
+                        pass
+                    if updated_box[0]:
+                        try:
+                            sync_m = pc.getClass().getDeclaredMethod("syncProxyList")
+                            sync_m.setAccessible(True)
+                            sync_m.invoke(pc)
+                        except Exception:
+                            pass
+                        pc.saveProxyList()
+                        try:
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
+                        except Exception:
+                            pass
+                finally:
+                    done_ev.set()
+
+            from android.os import Looper
+            if Looper.myLooper() == Looper.getMainLooper():
+                _apply_sort()
+            else:
+                run_on_ui_thread(_apply_sort)
+                done_ev.wait(timeout=5.0)
+            updated = updated_box[0]
+            if updated and not silent:
+                run_on_ui_thread(lambda: BulletinHelper.show_success("Прокси отсортированы по пингу"))
             return updated
         except Exception as e:
             self.log(f"sort_tg_proxies error: {e}")
@@ -3279,7 +3471,7 @@ class Plugin(BasePlugin):
         def on_pick(d, which):
             d.dismiss()
             if which == 0:
-                threading.Thread(target=plugin._quick_search_and_connect, daemon=True).start()
+                plugin._quick_search_and_connect()
             elif which == 1:
                 plugin._open_tg_country_filter_sheet(act)
             elif which == 2:
@@ -3303,13 +3495,25 @@ class Plugin(BasePlugin):
             if cell_jc is None:
                 return
             plugin = self
+            try:
+                f_info_cached = cell_jc.getDeclaredField("currentInfo")
+                f_info_cached.setAccessible(True)
+            except Exception:
+                f_info_cached = None
+            try:
+                f_tv_cached = cell_jc.getDeclaredField("textView")
+                f_tv_cached.setAccessible(True)
+            except Exception:
+                f_tv_cached = None
 
             def _decorate_cell(cell):
                 if not bool(plugin.get_setting("show_proxy_badges", True)):
                     return
                 try:
-                    f_info = cell.getClass().getDeclaredField("currentInfo")
-                    f_info.setAccessible(True)
+                    f_info = f_info_cached
+                    if f_info is None:
+                        f_info = cell.getClass().getDeclaredField("currentInfo")
+                        f_info.setAccessible(True)
                     info = f_info.get(cell)
                     if info is None:
                         return
@@ -3319,8 +3523,10 @@ class Plugin(BasePlugin):
                     srv = str(s.getAddress() or "").strip()
                     if not srv:
                         return
-                    f_tv = cell.getClass().getDeclaredField("textView")
-                    f_tv.setAccessible(True)
+                    f_tv = f_tv_cached
+                    if f_tv is None:
+                        f_tv = cell.getClass().getDeclaredField("textView")
+                        f_tv.setAccessible(True)
                     tv = f_tv.get(cell)
                     if tv is None:
                         return
@@ -3328,14 +3534,15 @@ class Plugin(BasePlugin):
                     if not cur_txt:
                         return
 
-                    sec = str(s.getSecret() or "").lower()
+                    raw_sec = str(s.getSecret() or "")
+                    sec = raw_sec.lower()
                     stype = str(s.getType() or "").upper()
                     badge = ""
                     if "SOCKS" in stype:
                         badge = "SOCKS5"
                     elif "WEB" in stype:
                         badge = "WEB"
-                    elif sec.startswith("ee") or len(sec) > 32:
+                    elif _is_fake_tls_secret(raw_sec):
                         badge = "TLS"
                     elif sec.startswith("dd"):
                         badge = "DD"
@@ -3343,12 +3550,54 @@ class Plugin(BasePlugin):
                     flag = ""
                     try:
                         if dex.loaded:
-                            g_str = dex.call("pyResolveCountry", srv)
+                            g_str = dex.call("pyGetCachedCountry", srv)
                             if g_str and "{" in str(g_str):
                                 gd = json.loads(str(g_str))
                                 cc = gd.get("country_code", "")
                                 if cc and len(cc) == 2:
                                     flag = "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in cc.upper())
+                            if not flag:
+                                pend = getattr(plugin, "_pending_geo_hosts", None)
+                                if pend is None:
+                                    pend = set()
+                                    plugin._pending_geo_hosts = pend
+                                srv_norm = srv.split("/", 1)[0].lower()
+                                if srv_norm and srv_norm not in pend:
+                                    pend.add(srv_norm)
+
+                                    def _bg_geo(target_cell=cell, target_tv=tv, target_srv=srv, target_srv_norm=srv_norm, field_info=f_info):
+                                        try:
+                                            res_g = dex.call("pyResolveCountry", target_srv_norm)
+                                            if res_g and "{" in str(res_g):
+                                                gd2 = json.loads(str(res_g))
+                                                cc2 = gd2.get("country_code", "")
+                                                if cc2 and len(cc2) == 2:
+                                                    fl2 = "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in cc2.upper())
+
+                                                    def _apply_ui():
+                                                        try:
+                                                            cur_info = field_info.get(target_cell)
+                                                            cur_s = getattr(cur_info, "settings", None) if cur_info is not None else None
+                                                            if cur_s is None or str(cur_s.getAddress() or "").strip() != target_srv:
+                                                                return
+                                                            t_now = str(target_tv.getText() or "")
+                                                            if t_now and fl2 not in t_now:
+                                                                target_tv.setText(f"{fl2} {t_now}")
+                                                        except Exception:
+                                                            pass
+
+                                                    run_on_ui_thread(_apply_ui)
+                                        except Exception:
+                                            pass
+
+                                    geo_ex = getattr(plugin, "_geo_executor", None)
+                                    if geo_ex is not None:
+                                        try:
+                                            geo_ex.submit(_bg_geo)
+                                        except Exception:
+                                            pass
+                                    else:
+                                        threading.Thread(target=_bg_geo, daemon=True).start()
                     except Exception:
                         pass
 
@@ -3374,42 +3623,80 @@ class Plugin(BasePlugin):
 
     def _register_realtime_observer(self):
         try:
-            if getattr(self, "_rt_observer", None) is not None:
+            if getattr(self, "_rt_observers", None):
                 return
             NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
-            acc = int(UserConfig.selectedAccount)
             plugin = self
+            notif_new_msgs = int(NotificationCenter.didReceiveNewMessages)
+            notif_conn_state = int(NotificationCenter.didUpdateConnectionState)
 
             class _RtObserver(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
                 def didReceivedNotification(self, notif_id, account, args):
                     try:
-                        if not bool(plugin.get_setting("realtime_enabled", True)):
+                        nid = int(notif_id)
+                        if nid == notif_conn_state:
+                            if bool(plugin.get_setting("offline_harvest_enabled", True)):
+                                conn_state = _call_dex("pyGetConnectionState")
+                                if conn_state in (3, 5):
+                                    last_h = int(plugin.get_setting("last_offline_harvest_time", 0) or 0)
+                                    if getattr(plugin, "_pending_offline_harvest", False) or (int(time.time()) - last_h >= 1800):
+                                        def _delayed_h():
+                                            if plugin._stop_event.wait(2.0):
+                                                return
+                                            plugin._trigger_offline_harvest(force=False)
+                                        threading.Thread(target=_delayed_h, daemon=True, name="ConnRestoreHarvest").start()
                             return
-                        if args is None or len(args) < 2:
-                            return
-                        did = int(args[0])
-                        msgs = args[1]
-                        if msgs is not None:
-                            plugin._handle_realtime_messages(int(account), did, msgs)
+                        if nid == notif_new_msgs:
+                            rt_on = bool(plugin.get_setting("realtime_enabled", True))
+                            hv_on = bool(plugin.get_setting("offline_harvest_enabled", True))
+                            if not rt_on and not hv_on:
+                                return
+                            if args is None or len(args) < 2:
+                                return
+                            did = int(args[0])
+                            msgs = args[1]
+                            if msgs is not None:
+                                plugin._handle_realtime_messages(int(account), did, msgs)
                     except Exception:
                         pass
 
-            obs = _RtObserver()
-            self._rt_observer = obs
-            self._rt_account = acc
-            nc = NotificationCenter.getInstance(acc)
-            nc.addObserver(obs, NotificationCenter.didReceiveNewMessages)
+            registered = []
+            max_acc = int(getattr(UserConfig, "MAX_ACCOUNT_COUNT", 4))
+            for acc in range(max_acc):
+                try:
+                    uc = UserConfig.getInstance(acc)
+                    if uc is not None and uc.isClientActivated():
+                        obs = _RtObserver()
+                        nc = NotificationCenter.getInstance(acc)
+                        nc.addObserver(obs, notif_new_msgs)
+                        nc.addObserver(obs, notif_conn_state)
+                        registered.append((acc, obs))
+                except Exception:
+                    pass
+            if not registered:
+                acc = int(UserConfig.selectedAccount)
+                obs = _RtObserver()
+                nc = NotificationCenter.getInstance(acc)
+                nc.addObserver(obs, notif_new_msgs)
+                nc.addObserver(obs, notif_conn_state)
+                registered.append((acc, obs))
+            self._rt_observers = registered
         except Exception as e:
             self.log(f"_register_realtime_observer err: {e}")
 
     def _unregister_realtime_observer(self):
         try:
-            obs = getattr(self, "_rt_observer", None)
-            if obs is not None:
+            obs_list = getattr(self, "_rt_observers", None)
+            if obs_list:
                 NotificationCenter = jclass("org.telegram.messenger.NotificationCenter")
-                acc = getattr(self, "_rt_account", int(UserConfig.selectedAccount))
-                NotificationCenter.getInstance(acc).removeObserver(obs, NotificationCenter.didReceiveNewMessages)
-                self._rt_observer = None
+                for acc, obs in obs_list:
+                    try:
+                        nc = NotificationCenter.getInstance(acc)
+                        nc.removeObserver(obs, NotificationCenter.didReceiveNewMessages)
+                        nc.removeObserver(obs, NotificationCenter.didUpdateConnectionState)
+                    except Exception:
+                        pass
+                self._rt_observers = []
         except Exception:
             pass
 
@@ -3433,7 +3720,10 @@ class Plugin(BasePlugin):
                 except Exception:
                     pass
                 try:
-                    chat_obj = mc.getChat(jlong(-did if did < 0 else did))
+                    if did < 0:
+                        chat_obj = mc.getChat(jlong(-did))
+                    else:
+                        chat_obj = mc.getUser(jlong(did))
                     if chat_obj is not None:
                         uname = str(getattr(chat_obj, "username", "") or "").lower()
                         if uname and uname == c_tok:
@@ -3444,16 +3734,32 @@ class Plugin(BasePlugin):
             if matched_ch is None:
                 return
 
+            disp_name = matched_ch.get("display", matched_ch.get("chat", ""))
             extracted = []
             for m_obj in _iter_java_list(msgs_java):
                 tl_m = getattr(m_obj, "messageOwner", m_obj)
                 if tl_m is not None:
-                    extracted.extend(_extract_proxy_candidates_from_message(tl_m))
+                    for p in _extract_proxy_candidates_from_message(tl_m):
+                        p["source"] = disp_name
+                        extracted.append(p)
             if not extracted:
                 return
 
-            extracted = self._filter_candidates_dead_and_host(extracted)
+            extracted = self._filter_candidates_dead_and_host(extracted, apply_host_limit=False)
+            if bool(self.get_setting("only_tls_enabled", False)):
+                extracted = [
+                    c for c in extracted
+                    if "socks" not in str(c.get("type", "")).lower()
+                    and int(c.get("port") or 0) == 443
+                    and _is_fake_tls_secret(c.get("secret", ""))
+                ]
             if not extracted:
+                return
+
+            if bool(self.get_setting("offline_harvest_enabled", True)):
+                self._update_offline_raw_pool(extracted)
+
+            if not bool(self.get_setting("realtime_enabled", True)):
                 return
 
             def _rt_worker():
@@ -3461,14 +3767,18 @@ class Plugin(BasePlugin):
                     alive = _batch_check_candidates(extracted, timeout_ms=2500)
                     if not alive:
                         return
+                    if bool(self.get_setting("offline_harvest_enabled", True)) or bool(self.get_setting("doomsday_mode_enabled", True)):
+                        self._update_doomsday_cache(alive)
                     if bool(self.get_setting("auto_add_enabled", False)) or bool(self.get_setting("auto_add_proxies", False)):
-                        links = [p.get("link") or p.get("url") for p in alive if (p.get("link") or p.get("url"))]
+                        to_add = self._limit_proxies_per_host(alive)
+                        links = [p.get("link") or p.get("url") for p in to_add if (p.get("link") or p.get("url"))]
                         if links and dex.loaded:
-                            dex.call("pyAddAllProxies", json.dumps(links))
-                            self._record_added_proxies(alive)
-                            self._enforce_proxy_limit()
-                            if bool(self.get_setting("auto_sort_by_ping", True)):
-                                self._sort_tg_proxies_by_ping(silent=True)
+                            added = dex.call("pyAddAllProxies", json.dumps(links))
+                            if added and int(added) > 0:
+                                self._record_added_proxies(to_add)
+                                self._enforce_proxy_limit()
+                                if bool(self.get_setting("auto_sort_by_ping", True)):
+                                    self._sort_tg_proxies_by_ping(silent=True)
                 except Exception as ex:
                     self.log(f"realtime worker err: {ex}")
 
@@ -3492,8 +3802,9 @@ class Plugin(BasePlugin):
             was_paused = False
             resume_grace_until = 0.0
 
-            while getattr(self, "_watchdog_running", False):
-                time.sleep(1.0)
+            while getattr(self, "_watchdog_running", False) and not self._stop_event.is_set():
+                if self._stop_event.wait(1.0):
+                    break
                 try:
                     now = time.time()
                     from org.telegram.messenger import SharedConfig, ApplicationLoader
@@ -3607,14 +3918,18 @@ class Plugin(BasePlugin):
 
     def _start_startup_tasks(self):
         def worker():
-            time.sleep(10.0)
+            if self._stop_event.wait(8.0):
+                return
             try:
+                if bool(self.get_setting("offline_harvest_enabled", True)):
+                    self._trigger_offline_harvest(force=False)
                 from org.telegram.messenger import SharedConfig
                 if not SharedConfig.isProxyEnabled():
                     return
                 if self.get_setting("auto_clean_enabled", False) and self.get_setting("auto_clean_on_startup", False):
                     self._trigger_background_auto_clean()
-                    time.sleep(3.0)
+                    if self._stop_event.wait(3.0):
+                        return
                 if self.get_setting("auto_add_enabled", False) and self.get_setting("auto_add_on_startup", False):
                     self._trigger_background_auto_scan(auto_add_on_finish=True)
             except Exception as e:
@@ -3821,9 +4136,258 @@ class Plugin(BasePlugin):
                 c for c in vals
                 if "socks" not in str(c.get("type", "")).lower()
                 and int(c.get("port") or 0) == 443
-                and (str(c.get("secret", "")).lower().startswith("ee") or len(str(c.get("secret", ""))) > 32)
+                and _is_fake_tls_secret(c.get("secret", ""))
             ]
         return vals
+
+    def _get_offline_raw_pool(self):
+        raw = self.get_setting("offline_raw_pool", "{}")
+        now = int(time.time())
+        ttl_7d = 7 * 86400
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {}
+        cleaned = {}
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            hts = int(v.get("harvested_ts") or 0)
+            if hts > 0 and (now - hts) < ttl_7d:
+                cleaned[k] = v
+        if len(cleaned) != len(data):
+            try:
+                self.set_setting("offline_raw_pool", json.dumps(cleaned))
+            except Exception:
+                pass
+        return cleaned
+
+    def _save_offline_raw_pool(self, pool):
+        try:
+            if len(pool) > 500:
+                items = sorted(pool.items(), key=lambda kv: int(kv[1].get("harvested_ts", 0)), reverse=True)[:500]
+                pool = dict(items)
+            self.set_setting("offline_raw_pool", json.dumps(pool))
+        except Exception:
+            pass
+
+    def _update_offline_raw_pool(self, proxies):
+        if not proxies:
+            return
+        now = int(time.time())
+        pool = self._get_offline_raw_pool()
+        changed = False
+        for p in proxies:
+            if not isinstance(p, dict):
+                continue
+            srv = str(p.get("server") or "").strip().lower()
+            try:
+                prt = int(p.get("port") or 0)
+            except Exception:
+                prt = 0
+            link = str(p.get("link") or p.get("url") or "").strip()
+            if not srv or prt <= 0 or not link:
+                continue
+            key = f"{srv}:{prt}:{str(p.get('secret') or '').lower()}"
+            prev = pool.get(key, {})
+            pool[key] = {
+                "server": srv,
+                "port": prt,
+                "link": link,
+                "url": link,
+                "type": str(p.get("type") or prev.get("type") or "MTProto"),
+                "secret": str(p.get("secret") or prev.get("secret") or ""),
+                "user": str(p.get("user") or prev.get("user") or ""),
+                "pass": str(p.get("pass") or prev.get("pass") or ""),
+                "source": str(p.get("source") or prev.get("source") or ""),
+                "msg_link": str(p.get("msg_link") or prev.get("msg_link") or ""),
+                "harvested_ts": now,
+            }
+            changed = True
+        if changed:
+            self._save_offline_raw_pool(pool)
+
+    def _get_offline_stored_candidates(self, only_tls=False):
+        verified = []
+        seen = set()
+
+        def _add_item(item, bucket):
+            if not isinstance(item, dict):
+                return
+            srv = str(item.get("server") or "").strip().lower()
+            try:
+                prt = int(item.get("port") or 0)
+            except Exception:
+                prt = 0
+            link = str(item.get("link") or item.get("url") or "").strip()
+            if not srv or prt <= 0 or not link:
+                return
+            if only_tls:
+                if "socks" in str(item.get("type", "")).lower() or prt != 443 or not _is_fake_tls_secret(item.get("secret", "")):
+                    return
+            k = (str(item.get("type") or "MTProto").lower(), srv, prt, str(item.get("secret") or "").lower())
+            if k in seen:
+                return
+            seen.add(k)
+            c = dict(item)
+            c["link"] = link
+            c["url"] = link
+            bucket.append(c)
+
+        for x in (getattr(self, "_last_results", None) or []):
+            _add_item(x, verified)
+        for x in self._get_doomsday_candidates(only_tls=only_tls):
+            _add_item(x, verified)
+        verified = self._filter_candidates_dead_and_host(verified, apply_host_limit=False)
+        verified = self._prioritize_candidates_smart(verified)
+
+        raw_pool = list(self._get_offline_raw_pool().values())
+        raw_pool.sort(key=lambda x: int(x.get("harvested_ts", 0)), reverse=True)
+        raw_list = []
+        for x in raw_pool:
+            _add_item(x, raw_list)
+        raw_list = self._filter_candidates_dead_and_host(raw_list, apply_host_limit=False)
+        raw_list = self._prioritize_candidates_smart(raw_list)
+
+        return verified + raw_list
+
+    def _trigger_offline_harvest(self, force=False, notify=False):
+        if not force and not bool(self.get_setting("offline_harvest_enabled", True)):
+            return
+        if getattr(self, "_is_offline_harvesting", False):
+            return
+        if not force:
+            last_h = int(self.get_setting("last_offline_harvest_time", 0) or 0)
+            if int(time.time()) - last_h < 1800:
+                return
+        if not self._is_network_available():
+            if notify:
+                run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("offline_harvest_no_conn")))
+            return
+
+        self._is_offline_harvesting = True
+        if notify:
+            run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("offline_harvest_started")))
+
+        def worker():
+            try:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+
+                conn_state = _call_dex("pyGetConnectionState")
+                is_tg_online = conn_state in (3, 5)
+                all_ch = self._get_channels_config()
+                enabled_channels = [c for c in all_ch if not isinstance(c, dict) or c.get("enabled", True)]
+                if not enabled_channels:
+                    return
+
+                target_channels = []
+                for ch in enabled_channels:
+                    ch_name = ch.get("chat", "") if isinstance(ch, dict) else str(ch)
+                    is_url = (isinstance(ch, dict) and ch.get("type") == "url") or str(ch_name).lower().startswith(("http://", "https://"))
+                    if is_tg_online or is_url:
+                        target_channels.append(ch)
+
+                if not is_tg_online:
+                    self._pending_offline_harvest = True
+
+                if not target_channels:
+                    if notify:
+                        run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("offline_harvest_no_conn")))
+                    return
+
+                only_tls = bool(self.get_setting("only_tls_enabled", False))
+                depth = self._get_depth_days()
+                harvested = {}
+                with ThreadPoolExecutor(max_workers=min(5, max(1, len(target_channels)))) as pool:
+                    futs = [
+                        pool.submit(self._fetch_channel_candidates, ch, depth, 3, 50, False, only_tls)
+                        for ch in target_channels
+                    ]
+                    for fut in as_completed(futs):
+                        try:
+                            cands, _ = fut.result()
+                            for p in cands:
+                                k = (p["type"], p["server"].lower(), p["port"], p["secret"])
+                                if k not in harvested:
+                                    harvested[k] = p
+                        except Exception:
+                            pass
+
+                cands_list = self._filter_candidates_dead_and_host(list(harvested.values()), apply_host_limit=False)
+                if cands_list:
+                    self._update_offline_raw_pool(cands_list)
+                    cands_list = self._prioritize_candidates_smart(cands_list)
+                    alive_all = []
+                    to_verify = cands_list[:120]
+                    for i in range(0, len(to_verify), 60):
+                        chunk = to_verify[i:i + 60]
+                        res = _batch_check_candidates(chunk, timeout_ms=2500)
+                        if res:
+                            alive_all.extend(res)
+                    if alive_all:
+                        alive_all.sort(key=lambda x: x.get("ping", 999999))
+                        self._update_doomsday_cache(alive_all)
+                        if not getattr(self, "_last_results", None):
+                            self._save_results(alive_all)
+                    if is_tg_online:
+                        self._pending_offline_harvest = False
+                    self.set_setting("last_offline_harvest_time", int(time.time()))
+
+                if notify:
+                    ver_cnt = len(self._get_doomsday_cache())
+                    raw_cnt = len(self._get_offline_raw_pool())
+                    run_on_ui_thread(lambda: BulletinHelper.show_success(L.g("offline_harvest_done", ver_cnt, raw_cnt)))
+            except Exception as e:
+                self.log(f"Offline harvest error: {e}")
+            finally:
+                self._is_offline_harvesting = False
+
+        threading.Thread(target=worker, daemon=True, name="OfflineProxyHarvest").start()
+
+    def _open_offline_vault_actions(self, *args):
+        view = args[0] if args else None
+        act, frag = _get_context_and_fragment(view)
+        if not act:
+            act = _get_act()
+        if not act:
+            return
+        ver_cnt = len(self._get_doomsday_cache())
+        raw_cnt = len(self._get_offline_raw_pool())
+        stored = self._get_offline_stored_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
+
+        b = AlertDialogBuilder(act)
+        b.set_title(L.g("offline_vault_title", len(stored)))
+        opts = [
+            "🔄 Собрать прокси со всех каналов сейчас",
+            "⚡ Проверить и подключиться из запаса",
+            f"📋 Показать сохранённые ({len(stored)})",
+            "🗑 Очистить офлайн-запас",
+        ]
+        plugin = self
+
+        def on_pick(d, which):
+            d.dismiss()
+            if which == 0:
+                plugin._trigger_offline_harvest(force=True, notify=True)
+            elif which == 1:
+                if not stored:
+                    BulletinHelper.show_error(L.g("offline_vault_empty"))
+                else:
+                    plugin._quick_search_and_connect()
+            elif which == 2:
+                if not stored:
+                    BulletinHelper.show_error(L.g("offline_vault_empty"))
+                else:
+                    plugin._show_results_bottom_sheet(stored, len(plugin._get_channels_config()), len(stored))
+            elif which == 3:
+                plugin.set_setting("offline_raw_pool", "{}")
+                plugin.set_setting("doomsday_proxy_cache", "{}")
+                plugin._rebuild_settings_ui()
+                BulletinHelper.show_info("Офлайн-запас очищен")
+
+        b.set_items(opts, on_pick)
+        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.show()
 
     DEFAULT_BASE_CHANNELS = [
         {"url": "https://t.me/webproxy", "flag": 1},
@@ -4583,7 +5147,7 @@ class Plugin(BasePlugin):
                     prev_id = step_history.pop()
                     _go_step(prev_id, push_history=False)
                 else:
-                    fallback_prev = {11: 1, 2: 1, 3: 2, 4: 3, 50: 4, 51: 50, 52: 50, 53: 52, 6: 53, 61: 6, 7: 6}.get(current_step[0])
+                    fallback_prev = {11: 1, 2: 1, 3: 2, 4: 3, 50: 4, 51: 50, 52: 50, 525: 52, 53: 525, 6: 53, 61: 6, 7: 6}.get(current_step[0])
                     if fallback_prev is not None:
                         _go_step(fallback_prev, push_history=False)
                     else:
@@ -4679,9 +5243,16 @@ class Plugin(BasePlugin):
                     def _s52():
                         content_wrap.addView(_make_title("Режим судного дня"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
                         content_wrap.addView(_make_sub("Есть ли в вашем регионе частые блокировки? В этом режиме все найденные рабочие прокси хранятся в кэше до 7 дней без ответа на случай, если каналы перестанут открываться."), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
-                        content_wrap.addView(_make_choice_btn("Да, включить дополнительные гарантии", True, lambda: (plugin.set_setting("doomsday_mode_enabled", True), _go_step(53))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
-                        content_wrap.addView(_make_choice_btn("Нет, обычный режим", False, lambda: (plugin.set_setting("doomsday_mode_enabled", False), _go_step(53))), LayoutHelper.createLinear(-1, -2))
+                        content_wrap.addView(_make_choice_btn("Да, включить дополнительные гарантии", True, lambda: (plugin.set_setting("doomsday_mode_enabled", True), _go_step(525))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Нет, обычный режим", False, lambda: (plugin.set_setting("doomsday_mode_enabled", False), _go_step(525))), LayoutHelper.createLinear(-1, -2))
                     _swap_content(_s52)
+                elif step_id == 525:
+                    def _s525():
+                        content_wrap.addView(_make_title("Собирать прокси про запас?"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_sub("Плагин будет собирать прокси со всех каналов и хранить у себя, даже если прокси в Telegram выключен (например, когда вы с VPN). Если потом без VPN не будет связи — плагин проверит и подключит их из базы."), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
+                        content_wrap.addView(_make_choice_btn("Да, собирать и хранить про запас (рекомендуется)", True, lambda: (plugin.set_setting("offline_harvest_enabled", True), plugin.set_setting("doomsday_mode_enabled", True), _go_step(53))), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
+                        content_wrap.addView(_make_choice_btn("Нет, искать только вручную", False, lambda: (plugin.set_setting("offline_harvest_enabled", False), _go_step(53))), LayoutHelper.createLinear(-1, -2))
+                    _swap_content(_s525)
                 elif step_id == 53:
                     def _s53():
                         content_wrap.addView(_make_title("Обновления"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
@@ -4731,7 +5302,15 @@ class Plugin(BasePlugin):
                     def _s7():
                         content_wrap.addView(_make_title("Готово!"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 10))
                         content_wrap.addView(_make_sub("Proxy Manager настроен под вашу сеть. Вы всегда можете изменить параметры в настройках плагина."), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 26))
-                        content_wrap.addView(_make_choice_btn("Открыть настройки", True, lambda: (plugin.set_setting("setup_completed", True), plugin.set_setting("setup_step", 7), _close_wizard())), LayoutHelper.createLinear(-1, -2))
+
+                        def _finish_wizard():
+                            plugin.set_setting("setup_completed", True)
+                            plugin.set_setting("setup_step", 7)
+                            _close_wizard()
+                            if bool(plugin.get_setting("offline_harvest_enabled", True)):
+                                plugin._trigger_offline_harvest(force=True)
+
+                        content_wrap.addView(_make_choice_btn("Открыть настройки", True, _finish_wizard), LayoutHelper.createLinear(-1, -2))
                     _swap_content(_s7)
 
             def _start_calibration_queue():
@@ -5539,7 +6118,7 @@ class Plugin(BasePlugin):
             if not isinstance(history, dict):
                 return []
             now = int(time.time())
-            return [k for k, v in history.items() if now - v < 7200]
+            return [k for k, v in history.items() if now - v < 900]
         except Exception:
             return []
 
@@ -5550,9 +6129,10 @@ class Plugin(BasePlugin):
 
         plugin = self
         def periodic_loop():
-            while getattr(plugin, "_periodic_worker_started", False):
+            while getattr(plugin, "_periodic_worker_started", False) and not plugin._stop_event.is_set():
                 try:
-                    time.sleep(30)
+                    if plugin._stop_event.wait(30.0):
+                        break
                     now = int(time.time())
 
                     if bool(plugin.get_setting("adaptive_timer", True)) and not plugin._is_network_available():
@@ -5560,6 +6140,12 @@ class Plugin(BasePlugin):
                     if bool(plugin.get_setting("skip_when_screen_off", True)) and not plugin._is_screen_interactive():
                         plugin._missed_bg_scan = True
                         continue
+
+                    # Periodic offline reserve harvest (works even when TG proxy is OFF)
+                    if bool(plugin.get_setting("offline_harvest_enabled", True)):
+                        last_h = int(plugin.get_setting("last_offline_harvest_time", 0) or 0)
+                        if now - last_h >= 3600:
+                            plugin._trigger_offline_harvest(force=False)
 
                     # Periodic auto-add
                     if plugin.get_setting("auto_add_enabled", False) and plugin.get_setting("auto_add_periodic_enabled", False):
@@ -5670,7 +6256,7 @@ class Plugin(BasePlugin):
                 text=L.g("only_tls_title"),
                 default=False,
                 subtext="Только Fake-TLS (443, ee...)",
-                icon="msg_lock",
+                icon="msg_secret",
             )
         )
         items.append(
@@ -5680,6 +6266,32 @@ class Plugin(BasePlugin):
                 default=True,
                 subtext="Ловить прокси сразу из новых постов",
                 icon="msg_instant",
+            )
+        )
+        def _on_offline_harvest_toggle(val):
+            self.set_setting("offline_harvest_enabled", bool(val))
+            if val:
+                self._trigger_offline_harvest(force=True, notify=True)
+
+        items.append(
+            Switch(
+                key="offline_harvest_enabled",
+                text=L.g("offline_harvest_title"),
+                default=True,
+                subtext=L.g("offline_harvest_sub"),
+                icon="msg_saved",
+                on_change=_on_offline_harvest_toggle,
+            )
+        )
+        ver_cnt = len(self._get_doomsday_cache())
+        raw_cnt = len(self._get_offline_raw_pool())
+        stored_cnt = len(self._get_offline_stored_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False))))
+        items.append(
+            Text(
+                text=L.g("offline_vault_title", stored_cnt),
+                subtext=L.g("offline_vault_sub", ver_cnt, raw_cnt),
+                icon="msg_archive",
+                on_click=lambda *args: self._open_offline_vault_actions(*args),
             )
         )
         max_host = int(self.get_setting("max_per_host", 2))
@@ -5759,7 +6371,7 @@ class Plugin(BasePlugin):
                     key="safe_clean_enabled",
                     text=L.g("safe_clean_title"),
                     default=True,
-                    icon="msg_lock",
+                    icon="msg_secret",
                 )
             )
             items.append(
@@ -5919,7 +6531,7 @@ class Plugin(BasePlugin):
                 key="auto_switch_enabled",
                 text=L.g("auto_switch_master"),
                 default=True,
-                icon="msg_autodownload",
+                icon="msg_download",
                 on_change=make_master_toggle("auto_switch_enabled", on_auto_switch_master_change),
             )
         )
@@ -5958,7 +6570,7 @@ class Plugin(BasePlugin):
                     key="auto_switch_media",
                     text=L.g("auto_switch_media_title"),
                     default=True,
-                    icon="msg_photo",
+                    icon="msg_photos",
                     on_change=make_master_toggle("auto_switch_media"),
                 )
             )
@@ -6077,7 +6689,7 @@ class Plugin(BasePlugin):
             Text(
                 text="Режим списков (БС / ЧС)",
                 subtext=list_labels.get(list_mode, "И Чёрные, и Белые"),
-                icon="msg_lock",
+                icon="msg_secret",
                 on_click=lambda *args: self._pick_str_setting("wizard_list_mode", "Работают ли Белые Списки?", [("black", "Нет, только Чёрные"), ("both", "И Чёрные, и Белые"), ("white", "Да, только Белые"), ("unknown", "Сам не знаю")], on_done=self._apply_wizard_profile_settings, *args),
             )
         )
@@ -6088,7 +6700,7 @@ class Plugin(BasePlugin):
                 text="Использую VPN",
                 default=False,
                 subtext="Учитывается при переключении и страйках",
-                icon="msg_shield",
+                icon="msg_permissions",
                 on_change=lambda v: (self.set_setting("wizard_uses_vpn", bool(v)), self._apply_wizard_profile_settings()),
             )
         )
@@ -6456,7 +7068,8 @@ class Plugin(BasePlugin):
                 BulletinHelper.show_info(L.g("scan_in_progress"))
             return
 
-        channels = self._get_channels_config()
+        all_ch = self._get_channels_config()
+        channels = [c for c in all_ch if c.get("enabled", True)]
         if not channels:
             BulletinHelper.show_error(L.g("no_channels"))
             return
@@ -6477,273 +7090,356 @@ class Plugin(BasePlugin):
             daemon=True,
         ).start()
 
-    def _perform_scan(self, channels, depth_days, max_batches=12, progress_cb=None):
+    def _resolve_channel_peer(self, ch_name, timeout=8.0):
         account = int(UserConfig.selectedAccount)
-        now = int(time.time())
-        cutoff_timestamp = now - depth_days * 86400
         mc = MessagesController.getInstance(account)
+        try:
+            did = int(ch_name)
+            peer = mc.getInputPeer(jlong(did))
+            if peer is not None:
+                chat_obj = mc.getChat(jlong(-did if did < 0 else did))
+                return peer, chat_obj
+        except Exception:
+            pass
+
+        clean_ch = str(ch_name or "").lstrip("@").strip()
+        if not clean_ch:
+            return None, None
+        cache_key = clean_ch.lower()
+        peer_cache = getattr(self, "_peer_cache", None)
+        if peer_cache is None:
+            peer_cache = {}
+            self._peer_cache = peer_cache
+        if cache_key in peer_cache:
+            cached_peer, cached_chat = peer_cache[cache_key]
+            if cached_peer is not None:
+                return cached_peer, cached_chat
+
+        try:
+            cached_obj = mc.getUserOrChat(clean_ch)
+            if cached_obj is not None and not getattr(cached_obj, "min", False):
+                p = mc.getInputPeer(cached_obj)
+                if p is not None and (getattr(p, "access_hash", 0) != 0 or getattr(p, "chat_id", 0) != 0):
+                    peer_cache[cache_key] = (p, cached_obj)
+                    return p, cached_obj
+        except Exception:
+            pass
+
+        req = TLRPC.TL_contacts_resolveUsername()
+        req.username = clean_ch
+        resp, err = _send_sync_request(req, timeout=timeout)
+        if resp is not None and getattr(resp, "chats", None) and resp.chats.size() > 0:
+            chat = resp.chats.get(0)
+            mc.putChats(resp.chats, False)
+            peer = mc.getInputPeer(chat)
+            if peer is not None:
+                peer_cache[cache_key] = (peer, chat)
+                return peer, chat
+        return None, None
+
+    def _fetch_channel_candidates(self, ch_entry, depth_days=1, max_batches=12, limit=50, is_quick=False, only_tls=False):
+        ch_name = ch_entry.get("chat", "") if isinstance(ch_entry, dict) else str(ch_entry)
+        topic_id = ch_entry.get("topic_id") if isinstance(ch_entry, dict) else None
+        display_name = ch_entry.get("display", ch_name) if isinstance(ch_entry, dict) else ch_name
+        if not ch_name:
+            return [], 0
+
+        if (isinstance(ch_entry, dict) and ch_entry.get("type") == "url") or str(ch_name).lower().startswith(("http://", "https://")):
+            try:
+                url_cands = _fetch_url_proxy_candidates(ch_name, display_name)
+                if only_tls:
+                    url_cands = [
+                        c for c in url_cands
+                        if "socks" not in str(c.get("type", "")).lower()
+                        and int(c.get("port") or 0) == 443
+                        and _is_fake_tls_secret(c.get("secret", ""))
+                    ]
+                return (url_cands[:limit] if is_quick else url_cands), 0
+            except Exception as ex:
+                self.log(f"URL source scan error {ch_name}: {ex}")
+                return [], 0
+
+        account = int(UserConfig.selectedAccount)
+        mc = MessagesController.getInstance(account)
+        now = int(time.time())
+        ch_flag = ch_entry.get("flag", 1) if isinstance(ch_entry, dict) else 1
+        try:
+            ch_flag = int(ch_flag)
+        except Exception:
+            ch_flag = 1
+
+        if is_quick:
+            channel_cutoff = 0
+            channel_max_batches = max_batches
+        elif ch_flag == 0:
+            channel_cutoff = 0
+            channel_max_batches = 25
+        elif ch_flag == 101:
+            channel_cutoff = now - 1 * 86400
+            channel_max_batches = max_batches
+        elif ch_flag == 103:
+            channel_cutoff = now - 3 * 86400
+            channel_max_batches = max_batches
+        elif ch_flag == 107:
+            channel_cutoff = now - 7 * 86400
+            channel_max_batches = max_batches
+        else:
+            channel_cutoff = now - depth_days * 86400
+            channel_max_batches = max_batches
+
+        req_timeout = 6.0 if is_quick else 10.0
+        peer, chat = self._resolve_channel_peer(ch_name, timeout=req_timeout)
+        if peer is None:
+            return [], 0
+
+        is_forum = False
+        if chat is not None:
+            try:
+                ChatObject = jclass("org.telegram.messenger.ChatObject")
+                is_forum = bool(ChatObject.isForum(chat))
+            except Exception:
+                try:
+                    is_forum = bool(getattr(chat, "forum", False))
+                except Exception:
+                    pass
+
+        all_candidates = {}
+        msgs_checked = 0
+
+        def _collect_msg(m_obj):
+            proxies = _extract_proxy_candidates_from_message(m_obj)
+            m_id = getattr(m_obj, "id", None)
+            msg_link = _build_msg_link(ch_name, topic_id, m_id)
+            added_here = 0
+            for p in proxies:
+                if only_tls:
+                    p_type = str(p.get("type", "MTProto")).lower()
+                    port = int(p.get("port") or 443)
+                    if "socks" in p_type or port != 443 or not _is_fake_tls_secret(p.get("secret", "")):
+                        continue
+                p["source"] = display_name
+                if msg_link:
+                    p["msg_link"] = msg_link
+                key = (p["type"], p["server"].lower(), p["port"], p["secret"])
+                if key not in all_candidates:
+                    all_candidates[key] = p
+                    added_here += 1
+            return added_here
+
+        found_single = False
+        if topic_id is not None and int(topic_id) > 0:
+            tid = int(topic_id)
+            try:
+                input_chan = None
+                if hasattr(peer, "channel_id") and getattr(peer, "channel_id", 0) != 0:
+                    input_chan = TLRPC.TL_inputChannel()
+                    input_chan.channel_id = peer.channel_id
+                    input_chan.access_hash = getattr(peer, "access_hash", 0)
+                elif chat is not None and hasattr(mc, "getInputChannel"):
+                    input_chan = mc.getInputChannel(chat)
+
+                if input_chan is not None:
+                    ch_req = TLRPC.TL_channels_getMessages()
+                    ch_req.channel = input_chan
+                    from java.lang import Integer
+                    ch_req.id = ArrayList()
+                    ch_req.id.add(Integer.valueOf(tid))
+                    m_resp, _ = _send_sync_request(ch_req, timeout=req_timeout)
+                    if m_resp is not None and getattr(m_resp, "messages", None):
+                        for sm in _iter_java_list(m_resp.messages):
+                            if getattr(sm, "id", None) is not None:
+                                msgs_checked += 1
+                                if _collect_msg(sm) > 0:
+                                    found_single = True
+            except Exception as ex:
+                self.log(f"Fetch via TL_channels_getMessages error: {ex}")
+
+            if not found_single:
+                try:
+                    single_req = TLRPC.TL_messages_getHistory()
+                    single_req.peer = peer
+                    single_req.offset_id = tid
+                    single_req.offset_date = 0
+                    single_req.add_offset = -5
+                    single_req.limit = 10
+                    single_req.max_id = 0
+                    single_req.min_id = 0
+                    single_req.hash = 0
+                    s_resp, _ = _send_sync_request(single_req, timeout=req_timeout)
+                    if s_resp is not None and getattr(s_resp, "messages", None):
+                        for sm in _iter_java_list(s_resp.messages):
+                            sm_id = getattr(sm, "id", None)
+                            if sm_id == tid or (sm_id is not None and abs(sm_id - tid) <= 1):
+                                msgs_checked += 1
+                                if _collect_msg(sm) > 0:
+                                    found_single = True
+                except Exception as ex:
+                    self.log(f"Fetch single post around {topic_id} error: {ex}")
+
+            # Single channel post (non-forum) already found proxies in quick mode -> done immediately
+            if is_quick and found_single and not is_forum:
+                return list(all_candidates.values()), msgs_checked
+
+        offset_id = 0
+        stop_channel = False
+        empty_reply_batches = 0
+        for batch_idx in range(channel_max_batches):
+            if stop_channel or (not is_quick and self._cancel_scan):
+                break
+
+            h_resp = None
+            h_err = None
+            if topic_id is not None and int(topic_id) > 0:
+                hist_req = TLRPC.TL_messages_getReplies()
+                hist_req.peer = peer
+                hist_req.msg_id = int(topic_id)
+                hist_req.offset_id = offset_id
+                hist_req.offset_date = 0
+                hist_req.add_offset = 0
+                hist_req.limit = limit
+                hist_req.max_id = 0
+                hist_req.min_id = 0
+                hist_req.hash = 0
+                h_resp, h_err = _send_sync_request(hist_req, timeout=req_timeout)
+
+            if h_err is not None or h_resp is None:
+                if topic_id is not None and int(topic_id) > 0:
+                    if ch_flag == 0 or found_single or batch_idx > 0 or is_forum:
+                        break
+                hist_req = TLRPC.TL_messages_getHistory()
+                hist_req.peer = peer
+                hist_req.offset_id = offset_id
+                hist_req.offset_date = 0
+                hist_req.add_offset = 0
+                hist_req.limit = limit
+                hist_req.max_id = 0
+                hist_req.min_id = 0
+                hist_req.hash = 0
+                h_resp, h_err = _send_sync_request(hist_req, timeout=req_timeout)
+
+            if h_err is not None or h_resp is None:
+                break
+
+            msgs = getattr(h_resp, "messages", None)
+            if not msgs or msgs.size() == 0:
+                break
+
+            msgs_checked += msgs.size()
+            batch_added = 0
+            for m in _iter_java_list(msgs):
+                m_date = getattr(m, "date", 0)
+                if batch_idx > 0 and channel_cutoff > 0 and m_date < channel_cutoff:
+                    stop_channel = True
+                    break
+                batch_added += _collect_msg(m)
+                offset_id = getattr(m, "id", offset_id)
+
+            if topic_id is not None and int(topic_id) > 0 and not is_forum:
+                if batch_added == 0:
+                    empty_reply_batches += 1
+                    if empty_reply_batches >= 2 or found_single:
+                        break
+                else:
+                    empty_reply_batches = 0
+
+        return list(all_candidates.values()), msgs_checked
+
+    def _perform_scan(self, channels, depth_days, max_batches=None, progress_cb=None):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        enabled_channels = [c for c in (channels or []) if not isinstance(c, dict) or c.get("enabled", True)]
+        if not enabled_channels:
+            return []
+
+        if max_batches is None:
+            eff_batches = 2 if depth_days <= 1 else (4 if depth_days <= 3 else 6)
+        else:
+            eff_batches = int(max_batches)
 
         all_candidates = {}
         checked_msgs_total = 0
+        only_tls = bool(self.get_setting("only_tls_enabled", False))
+        lock = threading.Lock()
+        done_ch = 0
+        total_ch = len(enabled_channels)
 
-        for ch_idx, ch_entry in enumerate(channels):
+        def _scan_one(ch_entry):
             if self._cancel_scan:
-                break
+                return [], 0, ch_entry
+            cands, m_cnt = self._fetch_channel_candidates(
+                ch_entry, depth_days=depth_days, max_batches=eff_batches, limit=50, is_quick=False, only_tls=only_tls
+            )
+            return cands, m_cnt, ch_entry
 
-            ch_name = ch_entry.get("chat", "")
-            topic_id = ch_entry.get("topic_id")
-            display_name = ch_entry.get("display", ch_name)
-
-            ch_flag = ch_entry.get("flag", 1)
-            try:
-                ch_flag = int(ch_flag)
-            except Exception:
-                ch_flag = 1
-
-            if ch_flag == 0:
-                channel_cutoff = 0
-                channel_max_batches = 25
-            elif ch_flag == 101:
-                channel_cutoff = now - 1 * 86400
-                channel_max_batches = max_batches
-            elif ch_flag == 103:
-                channel_cutoff = now - 3 * 86400
-                channel_max_batches = max_batches
-            elif ch_flag == 107:
-                channel_cutoff = now - 7 * 86400
-                channel_max_batches = max_batches
-            else:
-                channel_cutoff = now - depth_days * 86400
-                channel_max_batches = max_batches
-
-            if progress_cb:
-                progress_cb(ch_idx + 1, len(channels), display_name, checked_msgs_total, len(all_candidates))
-
-            if ch_entry.get("type") == "url" or str(ch_name).lower().startswith(("http://", "https://")):
+        workers = min(5, max(1, total_ch))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_scan_one, ch) for ch in enabled_channels]
+            for fut in as_completed(futs):
+                if self._cancel_scan:
+                    break
                 try:
-                    url_cands = _fetch_url_proxy_candidates(ch_name, display_name)
-                    for p in url_cands:
+                    cands, m_cnt, ch_entry = fut.result()
+                except Exception as e:
+                    self.log(f"Scan worker channel error: {e}")
+                    cands, m_cnt, ch_entry = [], 0, {}
+                with lock:
+                    done_ch += 1
+                    checked_msgs_total += m_cnt
+                    for p in cands:
                         key = (p["type"], p["server"].lower(), p["port"], p["secret"])
                         if key not in all_candidates:
                             all_candidates[key] = p
-                except Exception as ex:
-                    self.log(f"URL source scan error {ch_name}: {ex}")
-                continue
-
-            try:
-                peer = None
-                chat = None
-                try:
-                    did = int(ch_name)
-                    peer = mc.getInputPeer(jlong(did))
-                except Exception:
-                    peer = None
-
-                clean_ch = ch_name.lstrip("@").strip()
-                if peer is None:
-                    req = TLRPC.TL_contacts_resolveUsername()
-                    req.username = clean_ch
-                    resp, err = _send_sync_request(req, timeout=10.0)
-                    if (
-                        resp is not None
-                        and getattr(resp, "chats", None)
-                        and resp.chats.size() > 0
-                    ):
-                        chat = resp.chats.get(0)
-                        mc.putChats(resp.chats, False)
-                        peer = mc.getInputPeer(chat)
-
-                if peer is None:
-                    continue
-
-                found_single = False
-                if topic_id is not None and int(topic_id) > 0:
-                    tid = int(topic_id)
-                    try:
-                        input_chan = None
-                        if hasattr(peer, "channel_id") and getattr(peer, "channel_id", 0) != 0:
-                            input_chan = TLRPC.TL_inputChannel()
-                            input_chan.channel_id = peer.channel_id
-                            input_chan.access_hash = getattr(peer, "access_hash", 0)
-                        elif chat is not None and hasattr(mc, "getInputChannel"):
-                            input_chan = mc.getInputChannel(chat)
-
-                        if input_chan is not None:
-                            ch_req = TLRPC.TL_channels_getMessages()
-                            ch_req.channel = input_chan
-                            from java.lang import Integer
-                            ch_req.id = ArrayList()
-                            ch_req.id.add(Integer.valueOf(tid))
-                            m_resp, m_err = _send_sync_request(ch_req, timeout=10.0)
-                            if m_resp is not None and getattr(m_resp, "messages", None):
-                                for sm in _iter_java_list(m_resp.messages):
-                                    if getattr(sm, "id", None) is not None:
-                                        proxies = _extract_proxy_candidates_from_message(sm)
-                                        msg_link = _build_msg_link(ch_name, topic_id, getattr(sm, "id", tid))
-                                        for p in proxies:
-                                            p["source"] = display_name
-                                            if msg_link:
-                                                p["msg_link"] = msg_link
-                                            key = (
-                                                p["type"],
-                                                p["server"].lower(),
-                                                p["port"],
-                                                p["secret"],
-                                            )
-                                            if key not in all_candidates:
-                                                all_candidates[key] = p
-                                        if proxies:
-                                            found_single = True
-                    except Exception as ex:
-                        self.log(f"Fetch via TL_channels_getMessages error: {ex}")
-
-                    if not found_single:
-                        try:
-                            single_req = TLRPC.TL_messages_getHistory()
-                            single_req.peer = peer
-                            single_req.offset_id = tid
-                            single_req.offset_date = 0
-                            single_req.add_offset = -5
-                            single_req.limit = 10
-                            single_req.max_id = 0
-                            single_req.min_id = 0
-                            single_req.hash = 0
-                            s_resp, s_err = _send_sync_request(single_req, timeout=10.0)
-                            if s_resp is not None and getattr(s_resp, "messages", None):
-                                for sm in _iter_java_list(s_resp.messages):
-                                    sm_id = getattr(sm, "id", None)
-                                    if sm_id == tid or (sm_id is not None and abs(sm_id - tid) <= 1):
-                                        proxies = _extract_proxy_candidates_from_message(sm)
-                                        msg_link = _build_msg_link(ch_name, topic_id, sm_id)
-                                        for p in proxies:
-                                            p["source"] = display_name
-                                            if msg_link:
-                                                p["msg_link"] = msg_link
-                                            key = (
-                                                p["type"],
-                                                p["server"].lower(),
-                                                p["port"],
-                                                p["secret"],
-                                            )
-                                            if key not in all_candidates:
-                                                all_candidates[key] = p
-                                        if proxies:
-                                            found_single = True
-                        except Exception as ex:
-                            self.log(f"Fetch single post around {topic_id} error: {ex}")
-
-                offset_id = 0
-                stop_channel = False
-                for batch_idx in range(channel_max_batches):
-                    if stop_channel or self._cancel_scan:
-                        break
-
-                    h_resp = None
-                    h_err = None
-                    if topic_id is not None and int(topic_id) > 0:
-                        hist_req = TLRPC.TL_messages_getReplies()
-                        hist_req.peer = peer
-                        hist_req.msg_id = int(topic_id)
-                        hist_req.offset_id = offset_id
-                        hist_req.offset_date = 0
-                        hist_req.add_offset = 0
-                        hist_req.limit = 50
-                        hist_req.max_id = 0
-                        hist_req.min_id = 0
-                        hist_req.hash = 0
-                        h_resp, h_err = _send_sync_request(hist_req, timeout=10.0)
-
-                    if h_err is not None or h_resp is None:
-                        if topic_id is not None and int(topic_id) > 0:
-                            if ch_flag == 0 or found_single or batch_idx > 0:
-                                break
-                        hist_req = TLRPC.TL_messages_getHistory()
-                        hist_req.peer = peer
-                        hist_req.offset_id = offset_id
-                        hist_req.offset_date = 0
-                        hist_req.add_offset = 0
-                        hist_req.limit = 50
-                        hist_req.max_id = 0
-                        hist_req.min_id = 0
-                        hist_req.hash = 0
-                        h_resp, h_err = _send_sync_request(hist_req, timeout=12.0)
-
-                    if h_err is not None or h_resp is None:
-                        break
-
-                    msgs = getattr(h_resp, "messages", None)
-                    if not msgs or msgs.size() == 0:
-                        break
-
-                    checked_msgs_total += msgs.size()
-                    for m in _iter_java_list(msgs):
-                        m_date = getattr(m, "date", 0)
-                        if batch_idx > 0 and channel_cutoff > 0 and m_date < channel_cutoff:
-                            stop_channel = True
-                            break
-
-                        proxies = _extract_proxy_candidates_from_message(m)
-                        m_id = getattr(m, "id", None)
-                        msg_link = _build_msg_link(ch_name, topic_id, m_id)
-
-                        for p in proxies:
-                            p["source"] = display_name
-                            if msg_link:
-                                p["msg_link"] = msg_link
-                            key = (
-                                p["type"],
-                                p["server"].lower(),
-                                p["port"],
-                                p["secret"],
-                            )
-                            if key not in all_candidates:
-                                all_candidates[key] = p
-
-                        offset_id = getattr(m, "id", offset_id)
-
                     if progress_cb:
-                        progress_cb(ch_idx + 1, len(channels), display_name, checked_msgs_total, len(all_candidates))
+                        disp = ch_entry.get("display", ch_entry.get("chat", "")) if isinstance(ch_entry, dict) else str(ch_entry)
+                        progress_cb(done_ch, total_ch, disp, checked_msgs_total, len(all_candidates))
 
-            except Exception as e:
-                self.log(f"Scan error for channel {ch_name}: {e}")
-
-        candidates_list = self._filter_candidates_dead_and_host(list(all_candidates.values()))
+        candidates_list = self._filter_candidates_dead_and_host(list(all_candidates.values()), apply_host_limit=False)
+        candidates_list = self._prioritize_candidates_smart(candidates_list)
+        # Round-robin interleave by source and place MTProto/SOCKS5 before WebProxy so first chunks are fast
+        by_src = {}
+        for c in candidates_list:
+            by_src.setdefault(str(c.get("source") or ""), []).append(c)
+        interleaved = []
+        src_lists = list(by_src.values())
+        idx_rr = 0
+        while True:
+            added_rr = False
+            for sl in src_lists:
+                if idx_rr < len(sl):
+                    interleaved.append(sl[idx_rr])
+                    added_rr = True
+            if not added_rr:
+                break
+            idx_rr += 1
+        non_web = [c for c in interleaved if str(c.get("type") or "").lower() != "webproxy"]
+        web_only = [c for c in interleaved if str(c.get("type") or "").lower() == "webproxy"]
+        candidates_list = non_web + web_only
+        scan_cap = 100 if depth_days <= 1 else (160 if depth_days <= 3 else 220)
+        if len(candidates_list) > scan_cap:
+            candidates_list = candidates_list[:scan_cap]
         self._last_candidates_count = len(candidates_list)
         if not candidates_list or self._cancel_scan:
             return []
 
-        if bool(self.get_setting("only_tls_enabled", False)):
-            filtered = []
-            for c in candidates_list:
-                p_type = c.get("type", "MTProto")
-                port = c.get("port", 443)
-                sec = str(c.get("secret", "")).lower()
-                is_tls = sec.startswith("ee") or len(sec) > 32
-                if "socks" in str(p_type).lower() or port != 443 or not is_tls:
-                    continue
-                filtered.append(c)
-            candidates_list = filtered
-            self._last_candidates_count = len(candidates_list)
-            if not candidates_list or self._cancel_scan:
-                return []
-
         if progress_cb:
-            progress_cb(-1, len(channels), "", 0, len(candidates_list))
+            progress_cb(-1, total_ch, 0, 0, len(candidates_list))
 
         alive_proxies = []
         total_cands = len(candidates_list)
-        chunk_size = 20
+        chunk_size = 16
         for start_i in range(0, total_cands, chunk_size):
             if self._cancel_scan:
                 break
             chunk = candidates_list[start_i:start_i + chunk_size]
-            res_chunk = _batch_check_candidates(chunk, timeout_ms=3500)
+            res_chunk = _batch_check_candidates(chunk, timeout_ms=2500)
             if res_chunk:
                 alive_proxies.extend(res_chunk)
             if progress_cb:
                 done_cnt = min(start_i + len(chunk), total_cands)
-                progress_cb(-1, len(channels), "", done_cnt, total_cands)
+                progress_cb(-1, total_ch, len(alive_proxies), done_cnt, total_cands)
+
         alive_proxies.sort(key=lambda x: x.get("ping", 999999))
+        alive_proxies = self._limit_proxies_per_host(alive_proxies)
         _enrich_proxies_with_country(alive_proxies)
         whitelist = self._get_whitelist()
         if whitelist and alive_proxies:
@@ -6752,8 +7448,10 @@ class Plugin(BasePlugin):
                 alive_proxies = wl_matched
             else:
                 unknowns = [p for p in alive_proxies if not p.get("country_code")]
-                if unknowns:
+                if len(unknowns) == len(alive_proxies):
                     alive_proxies = unknowns
+                else:
+                    alive_proxies = []
         return alive_proxies
 
     def _run_scan_worker(self, channels, depth_days, scan_token=None):
@@ -6765,6 +7463,8 @@ class Plugin(BasePlugin):
                 if cur == -1:
                     pct = 80 + int((msgs_cnt / max(1, found_cnt)) * 18)
                     text = L.g("scan_progress_ping", msgs_cnt, found_cnt)
+                    if isinstance(ch_name, int):
+                        text = f"{text}\nНайдено рабочих: {ch_name}" if L.is_ru() else f"{text}\nWorking found: {ch_name}"
                 else:
                     pct = 5 + int(((cur - 1) / max(1, total)) * 75)
                     text = L.g("scan_progress_msg", cur, total, ch_name, msgs_cnt, found_cnt)
@@ -6780,11 +7480,10 @@ class Plugin(BasePlugin):
 
             alive_proxies = self._perform_scan(channels, depth_days, progress_cb=update_progress)
 
-            if not alive_proxies and bool(self.get_setting("doomsday_mode_enabled", True)):
-                doomsday_cands = self._get_doomsday_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
-                if doomsday_cands:
-                    doomsday_cands = self._prioritize_candidates_smart(doomsday_cands)
-                    alive_proxies = _batch_check_candidates(doomsday_cands[:120], timeout_ms=2500) or []
+            if not alive_proxies and (bool(self.get_setting("doomsday_mode_enabled", True)) or bool(self.get_setting("offline_harvest_enabled", True))):
+                stored_cands = self._get_offline_stored_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
+                if stored_cands:
+                    alive_proxies = _batch_check_candidates(stored_cands[:120], timeout_ms=2500) or []
 
             if scan_token is not None and scan_token != getattr(self, "_scan_token", None):
                 return
@@ -6858,133 +7557,70 @@ class Plugin(BasePlugin):
         threading.Thread(target=self._auto_connect_worker, daemon=True).start()
 
     def _auto_enable_on_no_connection_worker(self):
-        if getattr(self, "_is_quick_searching", False) or getattr(self, "_is_auto_connecting", False):
+        if getattr(self, "_is_quick_searching", False) or getattr(self, "_is_auto_connecting", False) or getattr(self, "_is_auto_enabling", False):
             return
+        self._is_auto_enabling = True
         try:
             from org.telegram.messenger import SharedConfig
             if SharedConfig.isProxyEnabled():
                 return
 
-            # 1. Try saved proxies in Telegram first (fast TCP ping)
-            if dex.loaded and dex.call("pyTryEnableAliveSavedProxy", 1500):
+            # 1. Try saved proxies in Telegram first
+            if dex.loaded and dex.call("pyTryEnableAliveSavedProxy", 2200):
                 run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("auto_enable_no_conn_triggered")))
                 self._on_proxy_switched()
                 return
 
-            # 2. Try cached results from previous scans
-            cached = getattr(self, "_last_results", None) or []
-            if cached:
-                alive_cached = _batch_check_candidates(cached[:40], timeout_ms=1500)
-                if alive_cached:
-                    alive_cached.sort(key=lambda x: x.get("ping", 999999))
-                    best = alive_cached[0]
-                    link = best.get("link") or best.get("url", "")
-                    if link and _py_apply_proxy(link):
-                        run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("auto_enable_no_conn_triggered")))
-                        self._on_proxy_switched()
-                        return
+            # 2. Try plugin offline reserve (verified cache + harvested raw pool)
+            only_tls = bool(self.get_setting("only_tls_enabled", False))
+            stored = self._get_offline_stored_candidates(only_tls=only_tls)
+            if stored:
+                whitelist = self._get_whitelist()
+                for i in range(0, min(len(stored), 180), 40):
+                    chunk = stored[i:i + 40]
+                    best = None
+                    if not whitelist and dex.loaded:
+                        w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(chunk), 2500, False)
+                        if w_str:
+                            try:
+                                best = json.loads(str(w_str))
+                            except Exception:
+                                best = None
+                    else:
+                        alive_cached = _batch_check_candidates(chunk, timeout_ms=2500)
+                        if alive_cached:
+                            if whitelist:
+                                _enrich_proxies_with_country(alive_cached)
+                                wl_matched = [p for p in alive_cached if p.get("country_code", "").upper() in whitelist]
+                                if wl_matched:
+                                    best = wl_matched[0]
+                                else:
+                                    unknowns = [p for p in alive_cached if not p.get("country_code")]
+                                    if len(unknowns) == len(alive_cached):
+                                        best = unknowns[0]
+                            else:
+                                best = alive_cached[0]
+                    if best:
+                        link = best.get("link") or best.get("url", "")
+                        if link and _py_apply_proxy(link):
+                            self._update_doomsday_cache([best])
+                            run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("auto_enable_no_conn_triggered")))
+                            self._on_proxy_switched()
+                            return
 
-            # 3. Fallback: trigger quick search (which also handles offline/disabled proxy)
+            # 3. Fallback: trigger quick search (which also handles offline URL sources)
             run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("auto_enable_no_conn_triggered")))
             self._quick_search_and_connect()
         except Exception as e:
             self.log(f"auto_enable_on_no_connection error: {e}")
+        finally:
+            self._is_auto_enabling = False
 
     def _quick_fetch_channel_candidates(self, ch_item, limit=25, max_batches=1, only_tls=False):
-        from org.telegram.messenger import MessagesController, UserConfig
-        from org.telegram.tgnet import TLRPC
-        from java.util import ArrayList
-
-        mc = MessagesController.getInstance(UserConfig.selectedAccount)
-        ch_name = ch_item.get("chat", "") if isinstance(ch_item, dict) else str(ch_item)
-        topic_id = ch_item.get("topic_id") if isinstance(ch_item, dict) else None
-        display_name = ch_item.get("display", ch_name) if isinstance(ch_item, dict) else ch_name
-        if not ch_name:
-            return []
-        if (isinstance(ch_item, dict) and ch_item.get("type") == "url") or str(ch_name).lower().startswith(("http://", "https://")):
-            cands = _fetch_url_proxy_candidates(ch_name, display_name)
-            if only_tls:
-                cands = [c for c in cands if "socks" not in str(c.get("type", "")).lower() and c.get("port") == 443 and (str(c.get("secret", "")).lower().startswith("ee") or len(str(c.get("secret", ""))) > 32)]
-            return cands[:limit]
-
-        peer = None
-        chat = None
-        try:
-            did = int(ch_name)
-            peer = mc.getInputPeer(jlong(did))
-        except Exception:
-            peer = None
-
-        clean_ch = ch_name.lstrip("@").strip()
-        if peer is None:
-            req = TLRPC.TL_contacts_resolveUsername()
-            req.username = clean_ch
-            resp, err = _send_sync_request(req, timeout=6.0)
-            if resp is not None and getattr(resp, "chats", None) and resp.chats.size() > 0:
-                chat = resp.chats.get(0)
-                mc.putChats(resp.chats, False)
-                peer = mc.getInputPeer(chat)
-
-        if peer is None:
-            return []
-
-        all_candidates = {}
-        offset_id = 0
-        for batch_idx in range(max_batches):
-            h_resp = None
-            h_err = None
-            if topic_id is not None and int(topic_id) > 0:
-                hist_req = TLRPC.TL_messages_getReplies()
-                hist_req.peer = peer
-                hist_req.msg_id = int(topic_id)
-                hist_req.offset_id = offset_id
-                hist_req.offset_date = 0
-                hist_req.add_offset = 0
-                hist_req.limit = limit
-                hist_req.max_id = 0
-                hist_req.min_id = 0
-                hist_req.hash = 0
-                h_resp, h_err = _send_sync_request(hist_req, timeout=6.0)
-
-            if h_err is not None or h_resp is None:
-                hist_req = TLRPC.TL_messages_getHistory()
-                hist_req.peer = peer
-                hist_req.offset_id = offset_id
-                hist_req.offset_date = 0
-                hist_req.add_offset = 0
-                hist_req.limit = limit
-                hist_req.max_id = 0
-                hist_req.min_id = 0
-                hist_req.hash = 0
-                h_resp, h_err = _send_sync_request(hist_req, timeout=6.0)
-
-            if h_err is not None or h_resp is None:
-                break
-
-            msgs = getattr(h_resp, "messages", None)
-            if not msgs or msgs.size() == 0:
-                break
-
-            for m in _iter_java_list(msgs):
-                proxies = _extract_proxy_candidates_from_message(m)
-                m_id = getattr(m, "id", None)
-                msg_link = _build_msg_link(ch_name, topic_id, m_id)
-                for p in proxies:
-                    if only_tls:
-                        p_type = str(p.get("type", "MTProto")).lower()
-                        port = p.get("port", 443)
-                        sec = str(p.get("secret", "")).lower()
-                        if "socks" in p_type or port != 443 or not (sec.startswith("ee") or len(sec) > 32):
-                            continue
-                    p["source"] = display_name
-                    if msg_link:
-                        p["msg_link"] = msg_link
-                    key = (p["type"], p["server"].lower(), p["port"], p["secret"])
-                    if key not in all_candidates:
-                        all_candidates[key] = p
-                offset_id = getattr(m, "id", offset_id)
-
-        return list(all_candidates.values())
+        cands, _ = self._fetch_channel_candidates(
+            ch_item, depth_days=1, max_batches=max_batches, limit=limit, is_quick=True, only_tls=only_tls
+        )
+        return cands
 
     def _quick_search_and_connect(self):
         if getattr(self, "_is_quick_searching", False) or getattr(self, "_is_scanning", False):
@@ -6994,6 +7630,8 @@ class Plugin(BasePlugin):
 
         def run():
             try:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+
                 run_on_ui_thread(lambda: BulletinHelper.show_info(L.g("quick_search_searching")))
 
                 # If proxy is currently OFF and Telegram is stuck connecting, try an alive saved proxy first
@@ -7002,120 +7640,190 @@ class Plugin(BasePlugin):
                     from org.telegram.messenger import SharedConfig
                     if not SharedConfig.isProxyEnabled() and dex.loaded:
                         conn_state = dex.call("pyGetConnectionState")
-                        if conn_state != 3:
-                            dex.call("pyTryEnableAliveSavedProxy", 1200)
+                        if conn_state not in (3, 5):
+                            if dex.call("pyTryEnableAliveSavedProxy", 2200):
+                                for _ in range(8):
+                                    time.sleep(0.25)
+                                    st_now = dex.call("pyGetConnectionState")
+                                    if st_now in (3, 5):
+                                        break
                 except Exception:
                     pass
 
-                channels = self._get_channel_tokens()
-                if not channels:
+                conn_state = _call_dex("pyGetConnectionState")
+                is_tg_online = conn_state in (3, 5)
+
+                all_ch = self._get_channel_tokens()
+                channels = [c for c in all_ch if not isinstance(c, dict) or c.get("enabled", True)]
+                stored_cands = self._get_offline_stored_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
+                if not channels and not stored_cands:
                     run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("no_channels")))
                     return
                 channels = self._sort_channels_by_priority(channels)
 
                 only_tls = bool(self.get_setting("only_tls_enabled", False))
                 whitelist = self._get_whitelist()
-                smart_enabled = bool(self.get_setting("smart_analysis_enabled", True))
-                alive = []
-
                 winner = None
 
-                # Pass 0: instant check of cached last scan results + Doomsday 7d cache first (works even when TG has no connection)
-                cached_list = list(getattr(self, "_last_results", None) or [])[:60]
-                if bool(self.get_setting("doomsday_mode_enabled", True)):
-                    seen_keys = set(f"{str(x.get('server', '')).lower()}:{int(x.get('port') or 0)}" for x in cached_list if isinstance(x, dict))
-                    for dc in self._get_doomsday_candidates(only_tls=only_tls)[:60]:
-                        dk = f"{str(dc.get('server', '')).lower()}:{int(dc.get('port') or 0)}"
-                        if dk not in seen_keys:
-                            seen_keys.add(dk)
-                            cached_list.append(dc)
-                if cached_list:
-                    cached_cands = self._filter_candidates_dead_and_host(cached_list)
-                    if only_tls:
-                        cached_cands = [c for c in cached_cands if "socks" not in str(c.get("type", "")).lower() and c.get("port") == 443 and (str(c.get("secret", "")).lower().startswith("ee") or len(str(c.get("secret", ""))) > 32)]
-                    cached_cands = self._prioritize_candidates_smart(cached_cands)
-                    if cached_cands:
-                        if not whitelist and dex.loaded:
-                            w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cached_cands), 2000, True)
-                            if w_str:
-                                try:
-                                    winner = json.loads(str(w_str))
-                                except Exception:
-                                    winner = None
-                        if not winner:
-                            c_alive = _batch_check_candidates(cached_cands, timeout_ms=2000)
-                            if c_alive:
-                                c_alive = [p for p in c_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
-                                if c_alive and whitelist:
-                                    _enrich_proxies_with_country(c_alive)
-                                    wl_matched = [p for p in c_alive if p.get("country_code", "").upper() in whitelist]
-                                    if wl_matched:
-                                        winner = wl_matched[0]
-                                elif c_alive:
-                                    winner = c_alive[0]
+                def _pick_from_batch(cands, timeout_ms=2500, skip_added=True):
+                    if not cands:
+                        return None
+                    if not whitelist and dex.loaded:
+                        w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cands), timeout_ms, skip_added)
+                        if w_str:
+                            try:
+                                parsed_w = json.loads(str(w_str))
+                                if parsed_w:
+                                    return parsed_w
+                            except Exception:
+                                pass
+                        return None
+                    batch_alive = _batch_check_candidates(cands, timeout_ms=timeout_ms)
+                    if not batch_alive:
+                        return None
+                    if skip_added and dex.loaded:
+                        batch_alive = [p for p in batch_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
+                    if not batch_alive:
+                        return None
+                    if whitelist:
+                        _enrich_proxies_with_country(batch_alive)
+                        wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
+                        if wl_matched:
+                            return wl_matched[0]
+                        unknowns = [p for p in batch_alive if not p.get("country_code")]
+                        if len(unknowns) == len(batch_alive):
+                            return unknowns[0]
+                        return None
+                    return batch_alive[0]
 
-                # Pass 1: fast streaming check (25 latest messages per channel, return VERY FIRST alive non-added proxy)
-                if not winner:
-                    for ch_item in channels:
-                        cands = self._quick_fetch_channel_candidates(ch_item, limit=25, max_batches=1, only_tls=only_tls)
-                        if not cands:
-                            continue
-                        cands = self._prioritize_candidates_smart(cands)
-                        if not whitelist and dex.loaded:
-                            w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cands), 2000, True)
-                            if w_str:
-                                try:
-                                    winner = json.loads(str(w_str))
-                                    if winner:
-                                        self._record_channel_stat(ch_item, 1)
-                                        break
-                                except Exception:
-                                    pass
-                        if not winner:
-                            batch_alive = _batch_check_candidates(cands, timeout_ms=2500)
-                            if batch_alive:
-                                batch_alive = [p for p in batch_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
-                                if batch_alive and whitelist:
-                                    _enrich_proxies_with_country(batch_alive)
-                                    wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
-                                    if wl_matched:
-                                        winner = wl_matched[0]
-                                        self._record_channel_stat(ch_item, 1)
-                                        break
-                                elif batch_alive:
-                                    winner = batch_alive[0]
-                                    self._record_channel_stat(ch_item, 1)
-                                    break
-                        if not winner:
-                            self._record_channel_stat(ch_item, 0)
+                def _check_stored_reserve():
+                    if not stored_cands:
+                        return None
+                    for i in range(0, min(len(stored_cands), 160), 40):
+                        w = _pick_from_batch(stored_cands[i:i + 40], timeout_ms=2500, skip_added=True)
+                        if w:
+                            return w
+                    cur_key = self._get_current_active_proxy_key()
+                    stored_no_cur = [
+                        c for c in stored_cands
+                        if self._get_proxy_key(c) != cur_key and not self._is_proxy_in_cooldown(c)
+                    ]
+                    for i in range(0, min(len(stored_no_cur), 160), 40):
+                        w = _pick_from_batch(stored_no_cur[i:i + 40], timeout_ms=2500, skip_added=False)
+                        if w:
+                            return w
+                    return None
 
-                # Pass 2: deeper fallback (up to 3 batches x 50 msgs per channel, no date cutoff)
-                if not winner:
-                    for ch_item in channels:
-                        cands = self._quick_fetch_channel_candidates(ch_item, limit=50, max_batches=3, only_tls=only_tls)
-                        if not cands:
-                            continue
-                        if not whitelist and dex.loaded:
-                            w_str = dex.call("pyBatchCheckFirstAlive", json.dumps(cands), 2500, True)
-                            if w_str:
-                                try:
-                                    winner = json.loads(str(w_str))
-                                    if winner:
-                                        break
-                                except Exception:
-                                    pass
-                        if not winner:
-                            batch_alive = _batch_check_candidates(cands, timeout_ms=3000)
-                            if batch_alive:
-                                batch_alive = [p for p in batch_alive if not _call_dex("pyIsProxyAdded", p.get("link") or p.get("url", ""))]
-                                if batch_alive and whitelist:
-                                    _enrich_proxies_with_country(batch_alive)
-                                    wl_matched = [p for p in batch_alive if p.get("country_code", "").upper() in whitelist]
-                                    winner = wl_matched[0] if wl_matched else batch_alive[0]
-                                elif batch_alive:
-                                    winner = batch_alive[0]
-                                if winner:
-                                    break
+                # When TG has NO connection, check stored plugin offline reserve FIRST (no waiting on dead RPCs)
+                if not is_tg_online:
+                    winner = _check_stored_reserve()
+
+                # Only fetch TG RPC channels if TG actually has connection; URL sources work anytime
+                fetch_channels = []
+                for ch in channels:
+                    ch_name = ch.get("chat", "") if isinstance(ch, dict) else str(ch)
+                    is_url = (isinstance(ch, dict) and ch.get("type") == "url") or str(ch_name).lower().startswith(("http://", "https://"))
+                    if is_tg_online or is_url:
+                        fetch_channels.append(ch)
+
+                # Pass 1: parallel fetch latest 30 msgs from all reachable channels (~1s total),
+                # then test prioritized MTProto/SOCKS5 candidates first so WebProxy never blocks fast channels
+                seen_checked = set()
+                fallback_pool = []
+                if not winner and fetch_channels:
+                    per_ch_results = []
+                    with ThreadPoolExecutor(max_workers=min(6, max(1, len(fetch_channels)))) as pool:
+                        fut_map = {
+                            pool.submit(self._quick_fetch_channel_candidates, ch, 30, 1, only_tls): ch
+                            for ch in fetch_channels
+                        }
+                        for fut in as_completed(fut_map):
+                            ch_item = fut_map[fut]
+                            try:
+                                cands = fut.result() or []
+                            except Exception:
+                                cands = []
+                            cands = self._filter_candidates_dead_and_host(cands, apply_host_limit=False)
+                            fresh = []
+                            for c in cands:
+                                ck = (c.get("type", ""), str(c.get("server", "")).lower(), int(c.get("port") or 0), c.get("secret", ""))
+                                if ck not in seen_checked:
+                                    seen_checked.add(ck)
+                                    fresh.append(c)
+                            if fresh:
+                                per_ch_results.append((ch_item, fresh))
+                            else:
+                                self._record_channel_stat(ch_item, 0)
+
+                    # Round-robin merge across channels so every source gets represented immediately
+                    merged_p1 = []
+                    rr_i = 0
+                    while True:
+                        added_rr = False
+                        for _ch, ch_cands in per_ch_results:
+                            if rr_i < len(ch_cands):
+                                merged_p1.append(ch_cands[rr_i])
+                                added_rr = True
+                        if not added_rr:
+                            break
+                        rr_i += 1
+
+                    if merged_p1:
+                        if bool(self.get_setting("offline_harvest_enabled", True)):
+                            self._update_offline_raw_pool(merged_p1)
+                        merged_p1 = self._prioritize_candidates_smart(merged_p1)
+                        p1_fast = [c for c in merged_p1 if str(c.get("type") or "").lower() != "webproxy"]
+                        p1_web = [c for c in merged_p1 if str(c.get("type") or "").lower() == "webproxy"]
+                        ordered_p1 = p1_fast + p1_web[:8]
+                        fallback_pool.extend(merged_p1)
+                        for i in range(0, len(ordered_p1), 40):
+                            winner = _pick_from_batch(ordered_p1[i:i + 40], timeout_ms=2500, skip_added=True)
+                            if winner:
+                                win_src = str(winner.get("source") or "")
+                                for ch_item, _ in per_ch_results:
+                                    if str(ch_item.get("display", ch_item.get("chat", ""))) == win_src:
+                                        self._record_channel_stat(ch_item, 1)
+                                break
+
+                # Pass 2: deeper parallel fallback (up to 3 batches x 50 msgs per channel)
+                if not winner and fetch_channels:
+                    deep_cands = []
+                    with ThreadPoolExecutor(max_workers=min(5, max(1, len(fetch_channels)))) as pool:
+                        fut_map = {
+                            pool.submit(self._quick_fetch_channel_candidates, ch, 50, 3, only_tls): ch
+                            for ch in fetch_channels
+                        }
+                        for fut in as_completed(fut_map):
+                            try:
+                                cands = fut.result() or []
+                            except Exception:
+                                cands = []
+                            cands = self._filter_candidates_dead_and_host(cands, apply_host_limit=False)
+                            for c in cands:
+                                ck = (c.get("type", ""), str(c.get("server", "")).lower(), int(c.get("port") or 0), c.get("secret", ""))
+                                if ck not in seen_checked:
+                                    seen_checked.add(ck)
+                                    deep_cands.append(c)
+                    if deep_cands:
+                        if bool(self.get_setting("offline_harvest_enabled", True)):
+                            self._update_offline_raw_pool(deep_cands)
+                        deep_cands = self._prioritize_candidates_smart(deep_cands)
+                        fallback_pool.extend(deep_cands)
+                        winner = _pick_from_batch(deep_cands[:120], timeout_ms=3000, skip_added=True)
+
+                # When TG was online and live channels had no new proxy, try stored reserve as fallback
+                if not winner and is_tg_online:
+                    winner = _check_stored_reserve()
+
+                # Pass 3: if all new proxies failed, allow connecting to an alive already-saved proxy (excluding current)
+                if not winner and fallback_pool:
+                    cur_key = self._get_current_active_proxy_key()
+                    pool_no_cur = [
+                        c for c in fallback_pool
+                        if self._get_proxy_key(c) != cur_key and not self._is_proxy_in_cooldown(c)
+                    ]
+                    if pool_no_cur:
+                        winner = _pick_from_batch(pool_no_cur[:60], timeout_ms=2500, skip_added=False)
 
                 if not winner:
                     run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("quick_search_none_found")))
@@ -7169,19 +7877,21 @@ class Plugin(BasePlugin):
                     for pi in _iter_java_list(saved):
                         s = getattr(pi, "settings", None)
                         if s and s.isValid():
-                            stype = "MTProto" if s.getType() and "MTPROTO" in str(s.getType()).upper() else "SOCKS5"
+                            t_str = str(s.getType() or "").upper()
+                            stype = "WebProxy" if "WEB" in t_str else ("MTProto" if "MTPROTO" in t_str else "SOCKS5")
                             candidates.append({
                                 "type": stype,
                                 "server": str(s.getAddress()),
                                 "port": int(s.getPort()),
                                 "secret": str(s.getSecret() or ""),
                                 "url": str(s.getLink() or ""),
+                                "link": str(s.getLink() or ""),
                             })
                     if candidates:
                         avail = [c for c in candidates if not self._is_proxy_in_cooldown(c)]
                         if not avail:
                             avail = candidates
-                        alive = _batch_check_candidates(avail, timeout_ms=1200)
+                        alive = _batch_check_candidates(avail, timeout_ms=2500)
                         if alive:
                             for c in alive:
                                 self._record_proxy_stat(c, success=True)
@@ -7227,20 +7937,22 @@ class Plugin(BasePlugin):
             except Exception as e:
                 self.log(f"auto_connect saved check error: {e}")
 
-            if self._last_results:
-                alive = _batch_check_candidates(self._last_results, timeout_ms=1200)
-                if alive:
-                    alive.sort(key=lambda x: x.get("ping", 999999))
-                    best = alive[0]
-                    if _py_apply_proxy(best["url"]):
-                        if self._should_notify("notify_on_switch"):
-                            run_on_ui_thread(
-                                lambda: BulletinHelper.show_success(
-                                    L.g("auto_connected_saved", best["server"], best["port"], best["ping"])
+            stored_cands = self._get_offline_stored_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
+            if stored_cands:
+                for i in range(0, min(len(stored_cands), 120), 60):
+                    alive = _batch_check_candidates(stored_cands[i:i + 60], timeout_ms=2500)
+                    if alive:
+                        alive.sort(key=lambda x: x.get("ping", 999999))
+                        best = alive[0]
+                        if _py_apply_proxy(best.get("link") or best.get("url", "")):
+                            if self._should_notify("notify_on_switch"):
+                                run_on_ui_thread(
+                                    lambda: BulletinHelper.show_success(
+                                        L.g("auto_connected_saved", best["server"], best["port"], best["ping"])
+                                    )
                                 )
-                            )
-                        self._on_proxy_switched()
-                        return
+                            self._on_proxy_switched()
+                            return
 
             channels = self._get_channel_tokens()
             if not channels:
@@ -7495,6 +8207,19 @@ class Plugin(BasePlugin):
 
         def worker():
             try:
+                if dex.loaded:
+                    res_str = dex.call("pyRemoveDeadProxies", 3500, False, "[]")
+                    if res_str:
+                        data = json.loads(str(res_str))
+                        d_val = int(data.get("deleted", 0))
+                        kept = int(data.get("kept", 0))
+                        if d_val > 0 and bool(plugin.get_setting("auto_sort_by_ping", True)):
+                            plugin._sort_tg_proxies_by_ping(silent=True)
+                        run_on_ui_thread(
+                            lambda: BulletinHelper.show_success(L.g("clean_removed_dead_result", d_val, kept))
+                        )
+                        return
+
                 import socket as _sock
                 from concurrent.futures import ThreadPoolExecutor, as_completed
                 from com.exteragram.messenger.proxy import ProxyController
@@ -7508,28 +8233,18 @@ class Plugin(BasePlugin):
 
                 cur = pc.getCurrentProxy()
                 snapshot = list(_iter_java_list(plist))
-                account = int(UserConfig.selectedAccount)
-                cm = ConnectionsManager.getInstance(account)
-                ReqDelegate = jclass("org.telegram.tgnet.RequestTimeDelegate")
 
                 def _check_pi(pi):
                     if pi is None:
                         return False
                     if pi == cur:
                         return True
-                    try:
-                        chk = bool(getattr(pi, "checking", False))
-                        av = bool(getattr(pi, "available", True))
-                        av_time = int(getattr(pi, "availableCheckTime", 0) or 0)
-                        if (not chk) and av_time > 0 and (not av):
-                            return False
-                    except Exception:
-                        pass
-
                     s = getattr(pi, "settings", None)
                     if s is None or not s.isValid():
                         return False
                     srv = str(s.getAddress() or "").strip()
+                    if "/" in srv:
+                        srv = srv.split("/", 1)[0]
                     prt = int(s.getPort() or 443)
                     if prt <= 0:
                         prt = 443
@@ -7537,15 +8252,14 @@ class Plugin(BasePlugin):
                         return False
 
                     stype = str(s.getType() or "").upper()
-                    # Step 1: socket TCP / SOCKS5 handshake
                     try:
                         sock = _sock.create_connection((srv, prt), timeout=2.5)
                         try:
                             sock.settimeout(2.5)
                             if "SOCKS" in stype:
-                                sock.sendall(b"\x05\x01\x00")
+                                sock.sendall(b"\x05\x02\x00\x02")
                                 resp = sock.recv(2)
-                                if len(resp) < 2 or resp[0] != 5:
+                                if len(resp) < 2 or resp[0] != 5 or resp[1] == 0xFF:
                                     return False
                         finally:
                             try:
@@ -7554,29 +8268,10 @@ class Plugin(BasePlugin):
                                 pass
                     except Exception:
                         return False
-
-                    # Step 2: native Telegram checkProxy verification
-                    try:
-                        ev = threading.Event()
-                        res_t = [-1]
-
-                        class _TimeCb(dynamic_proxy(ReqDelegate)):
-                            def run(self, t):
-                                try:
-                                    res_t[0] = int(t)
-                                except Exception:
-                                    res_t[0] = -1
-                                ev.set()
-
-                        cm.checkProxy(s, _TimeCb())
-                        if ev.wait(timeout=6.0):
-                            return res_t[0] >= 0
-                        return False
-                    except Exception:
-                        return True
+                    return True
 
                 results_map = {}
-                workers = min(12, max(1, len(snapshot)))
+                workers = min(16, max(1, len(snapshot)))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     fut_map = {pool.submit(_check_pi, pi): idx for idx, pi in enumerate(snapshot)}
                     for fut in as_completed(fut_map):
@@ -7728,11 +8423,26 @@ class Plugin(BasePlugin):
                     dex.call("pyClearAllProxies")
                 else:
                     from com.exteragram.messenger.proxy import ProxyController
+                    from org.telegram.messenger import NotificationCenter, MessagesController, SharedConfig
+                    from org.telegram.tgnet import ConnectionsManager
                     pc = ProxyController.getInstance()
+                    plist = list(_iter_java_list(pc.getProxyList()))
+                    for pi in plist:
+                        try:
+                            pc.deleteProxy(pi)
+                        except Exception:
+                            pass
                     pc.clearAll()
+                    SharedConfig.currentProxy = None
+                    try:
+                        ed = MessagesController.getGlobalMainSettings().edit()
+                        ed.putBoolean("proxy_enabled", False)
+                        ed.apply()
+                        ConnectionsManager.setProxySettings(False, None)
+                    except Exception:
+                        pass
                     pc.saveProxyList()
                     try:
-                        from org.telegram.messenger import NotificationCenter
                         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged)
                     except Exception:
                         pass
@@ -8575,7 +9285,7 @@ class Plugin(BasePlugin):
 
                     def do_cooldown():
                         if p_key:
-                            self._add_proxy_cooldown(p_key, duration_seconds=600)
+                            self._add_proxy_cooldown(p_key, duration=600)
                             BulletinHelper.show_info("Прокси добавлен в кулдаун на 10 мин.")
                     opt.add("В черный список (10 мин)", _make_runnable(do_cooldown))
 
@@ -8640,7 +9350,7 @@ class Plugin(BasePlugin):
                             pass
                     elif which == 4:
                         if p_key:
-                            self._add_proxy_cooldown(p_key, duration_seconds=600)
+                            self._add_proxy_cooldown(p_key, duration=600)
                             BulletinHelper.show_info("Прокси добавлен в кулдаун на 10 мин.")
                     elif which == 5 and m_link:
                         _open_link(m_link)
@@ -9088,7 +9798,7 @@ class Plugin(BasePlugin):
             d.dismiss()
             self._copy_all_links(alive)
 
-        builder.set_positive_button(L.g("add_all_to_tg"), lambda d, w: [d.dismiss(), self._show_add_proxies_options(alive_proxies)])
+        builder.set_positive_button(L.g("add_all_to_tg"), lambda d, w: [d.dismiss(), self._show_add_proxies_options(alive)])
         builder.set_neutral_button(L.g("copy_all_links"), on_copy_all)
         builder.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
         builder.show()
@@ -9158,7 +9868,7 @@ class Plugin(BasePlugin):
             server = p.get("server", "")
             port = p.get("port", "")
             ping = p.get("ping", 0)
-            url = p.get("url", "")
+            url = p.get("link") or p.get("url", "")
             flag = p.get("flag", "")
             country = p.get("country", "")
             source = p.get("source", "")
@@ -10156,16 +10866,37 @@ class Plugin(BasePlugin):
             BulletinHelper.show_error(L.g("no_proxies_in_clip"))
             return
 
-        added_count = 0
-        for p in candidates:
-            url = p.get("url")
-            if url and _py_add_proxy(url):
-                added_count += 1
+        BulletinHelper.show_info(L.g("checking_msg_proxies", len(candidates)))
+        plugin = self
 
-        if added_count > 0:
-            BulletinHelper.show_success(L.g("imported_success", added_count))
-        else:
-            BulletinHelper.show_error(L.g("no_proxies_in_clip"))
+        def worker():
+            try:
+                alive = _batch_check_candidates(candidates, timeout_ms=3000)
+                if not alive:
+                    run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("no_alive_proxies", len(candidates))))
+                    return
+                alive = plugin._limit_proxies_per_host(alive)
+                links = [p.get("link") or p.get("url") for p in alive if (p.get("link") or p.get("url"))]
+                added_count = 0
+                if links and dex.loaded:
+                    added_res = dex.call("pyAddAllProxies", json.dumps(links))
+                    added_count = int(added_res) if added_res is not None else 0
+                else:
+                    for url in links:
+                        if _py_add_proxy(url):
+                            added_count += 1
+                if added_count > 0:
+                    plugin._record_added_proxies(alive)
+                    plugin._enforce_proxy_limit()
+                    run_on_ui_thread(lambda cnt=added_count: BulletinHelper.show_success(L.g("imported_success", cnt)))
+                else:
+                    run_on_ui_thread(lambda: BulletinHelper.show_error(L.g("no_alive_proxies", len(candidates))))
+            except Exception as e:
+                err_s = str(e)
+                plugin.log(f"import worker err: {err_s}")
+                run_on_ui_thread(lambda msg=err_s: BulletinHelper.show_error(msg))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_message_proxy_click(self, ctx_dict):
         try:
@@ -10227,5 +10958,5 @@ class Plugin(BasePlugin):
 
 
 # __DEX_BEGIN__
-# PLACEHOLDER
+_DEX_PAYLOAD = ""
 # __DEX_END__
