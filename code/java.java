@@ -3,9 +3,17 @@ package com.exteraplugins.proxy_manager;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.HapticFeedbackConstants;
 import com.exteragram.messenger.proxy.ProxyController;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -65,8 +73,8 @@ public class Main {
     private static final String TAG = "ProxyManager";
     private static final int MAX_GEO_CACHE = 500;
     private static final java.util.concurrent.ConcurrentHashMap<String, String> GEO_CACHE = new java.util.concurrent.ConcurrentHashMap<String, String>();
-    public static final String VERSION = "1.0.79";
-    public static final int VERSION_CODE = 79;
+    public static final String VERSION = "1.1.0";
+    public static final int VERSION_CODE = 80;
 
     private static volatile boolean loaded = false;
     private static final java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook> sHooks = new java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook>();
@@ -1749,6 +1757,178 @@ public class Main {
         return lastChannelLongClickIdx;
     }
 
+    // ------------------------------------------------------------------
+    // Material Design 3 (M3 / Material You) Semantic Color Tokens
+    // Supports Android 12+ Dynamic Color with tonal M3 fallback
+    // ------------------------------------------------------------------
+
+    public static class M3Palette {
+        public final boolean dark;
+        public final int surface;
+        public final int surfaceContainerLow;
+        public final int surfaceContainer;
+        public final int surfaceContainerHigh;
+        public final int surfaceContainerHighest;
+
+        public final int primary;
+        public final int onPrimary;
+        public final int primaryContainer;
+        public final int onPrimaryContainer;
+
+        public final int secondaryContainer;
+        public final int onSecondaryContainer;
+
+        public final int onSurface;
+        public final int onSurfaceVariant;
+        public final int outline;
+        public final int outlineVariant;
+
+        public final int pingFastFg;
+        public final int pingFastBg;
+        public final int pingMidFg;
+        public final int pingMidBg;
+        public final int pingSlowFg;
+        public final int pingSlowBg;
+        public final int errorFg;
+        public final int errorBg;
+
+        private static int getSysColor(Context ctx, String name, int fallback) {
+            if (ctx != null && Build.VERSION.SDK_INT >= 31) {
+                try {
+                    int id = ctx.getResources().getIdentifier(name, "color", "android");
+                    if (id != 0) {
+                        return ctx.getColor(id);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return fallback;
+        }
+
+        private static int blend(int color1, int color2, float ratio) {
+            float inv = 1.0f - ratio;
+            int r = (int) (Color.red(color1) * inv + Color.red(color2) * ratio);
+            int g = (int) (Color.green(color1) * inv + Color.green(color2) * ratio);
+            int b = (int) (Color.blue(color1) * inv + Color.blue(color2) * ratio);
+            return Color.rgb(Math.min(255, Math.max(0, r)), Math.min(255, Math.max(0, g)), Math.min(255, Math.max(0, b)));
+        }
+
+        public static M3Palette resolve(Context ctx) {
+            boolean isDark = false;
+            try {
+                isDark = Theme.isCurrentThemeDark();
+            } catch (Throwable ignored) {}
+            return new M3Palette(ctx, isDark);
+        }
+
+        private M3Palette(Context ctx, boolean isDark) {
+            this.dark = isDark;
+            if (isDark) {
+                int n900 = getSysColor(ctx, "system_neutral1_900", 0xFF191C20);
+                int n800 = getSysColor(ctx, "system_neutral1_800", 0xFF2E3135);
+                int n1000 = getSysColor(ctx, "system_neutral1_1000", 0xFF0C0E12);
+                int n100 = getSysColor(ctx, "system_neutral1_100", 0xFFE2E2E9);
+                int nv200 = getSysColor(ctx, "system_neutral2_200", 0xFFC4C6D0);
+                int nv400 = getSysColor(ctx, "system_neutral2_400", 0xFF8E9099);
+                int nv700 = getSysColor(ctx, "system_neutral2_700", 0xFF44474F);
+
+                this.surface = blend(n900, n1000, 0.55f);
+                this.surfaceContainerLow = blend(n900, n1000, 0.25f);
+                this.surfaceContainer = n900;
+                this.surfaceContainerHigh = blend(n900, n800, 0.45f);
+                this.surfaceContainerHighest = blend(n900, n800, 0.85f);
+
+                this.primary = getSysColor(ctx, "system_accent1_200", 0xFFB0C6FF);
+                this.onPrimary = getSysColor(ctx, "system_accent1_800", 0xFF002D6E);
+                this.primaryContainer = getSysColor(ctx, "system_accent1_700", 0xFF28437F);
+                this.onPrimaryContainer = getSysColor(ctx, "system_accent1_100", 0xFFD9E2FF);
+
+                this.secondaryContainer = getSysColor(ctx, "system_accent2_700", 0xFF3E4759);
+                this.onSecondaryContainer = getSysColor(ctx, "system_accent2_100", 0xFFDAE2F9);
+
+                this.onSurface = n100;
+                this.onSurfaceVariant = nv200;
+                this.outline = nv400;
+                this.outlineVariant = nv700;
+
+                this.pingFastFg = 0xFF5EE0A0;
+                this.pingFastBg = 0x2834D399;
+                this.pingMidFg = 0xFFFFB25E;
+                this.pingMidBg = 0x2EFF9500;
+                this.pingSlowFg = 0xFFFF6E68;
+                this.pingSlowBg = 0x2EFF5449;
+                this.errorFg = 0xFFFF8982;
+                this.errorBg = 0x33EF4444;
+            } else {
+                int n10 = getSysColor(ctx, "system_neutral1_10", 0xFFFBFBFF);
+                int n50 = getSysColor(ctx, "system_neutral1_50", 0xFFF0F1F8);
+                int n100 = getSysColor(ctx, "system_neutral1_100", 0xFFE3E5EE);
+                int n900 = getSysColor(ctx, "system_neutral1_900", 0xFF1A1B20);
+                int nv700 = getSysColor(ctx, "system_neutral2_700", 0xFF45464F);
+                int nv500 = getSysColor(ctx, "system_neutral2_500", 0xFF757780);
+                int nv200 = getSysColor(ctx, "system_neutral2_200", 0xFFC5C6D0);
+
+                this.surface = blend(n10, n50, 0.25f);
+                this.surfaceContainerLow = blend(n10, n50, 0.55f);
+                this.surfaceContainer = n50;
+                this.surfaceContainerHigh = blend(n50, n100, 0.50f);
+                this.surfaceContainerHighest = n100;
+
+                this.primary = getSysColor(ctx, "system_accent1_600", 0xFF3E5AA9);
+                this.onPrimary = 0xFFFFFFFF;
+                this.primaryContainer = getSysColor(ctx, "system_accent1_100", 0xFFD9E2FF);
+                this.onPrimaryContainer = getSysColor(ctx, "system_accent1_900", 0xFF001945);
+
+                this.secondaryContainer = getSysColor(ctx, "system_accent2_100", 0xFFDAE2F9);
+                this.onSecondaryContainer = getSysColor(ctx, "system_accent2_900", 0xFF131C2B);
+
+                this.onSurface = n900;
+                this.onSurfaceVariant = nv700;
+                this.outline = nv500;
+                this.outlineVariant = nv200;
+
+                this.pingFastFg = 0xFF147A4B;
+                this.pingFastBg = 0x1E10B981;
+                this.pingMidFg = 0xFFC25E00;
+                this.pingMidBg = 0x1FED6C02;
+                this.pingSlowFg = 0xFFC62828;
+                this.pingSlowBg = 0x1FD32F2F;
+                this.errorFg = 0xFFB3261E;
+                this.errorBg = 0x22DC2626;
+            }
+        }
+    }
+
+    public static Drawable createM3Ripple(int bgColor, int rippleColor, float topRadiusDp, float bottomRadiusDp, int strokeColor) {
+        float tR = AndroidUtilities.dp(topRadiusDp);
+        float bR = AndroidUtilities.dp(bottomRadiusDp);
+        float[] radii = new float[] { tR, tR, tR, tR, bR, bR, bR, bR };
+
+        GradientDrawable content = new GradientDrawable();
+        content.setColor(bgColor);
+        content.setCornerRadii(radii);
+        if (strokeColor != 0) {
+            content.setStroke(AndroidUtilities.dp(1), strokeColor);
+        }
+
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(0xFFFFFFFF);
+        mask.setCornerRadii(radii);
+
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+    }
+
+    public static GradientDrawable createM3Shape(int bgColor, float topRadiusDp, float bottomRadiusDp, int strokeColor) {
+        float tR = AndroidUtilities.dp(topRadiusDp);
+        float bR = AndroidUtilities.dp(bottomRadiusDp);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bgColor);
+        gd.setCornerRadii(new float[] { tR, tR, tR, tR, bR, bR, bR, bR });
+        if (strokeColor != 0) {
+            gd.setStroke(AndroidUtilities.dp(1), strokeColor);
+        }
+        return gd;
+    }
+
     public static View pyCreateReorderableChannelsView(
             final Context ctx,
             final String channelsJson,
@@ -1762,8 +1942,13 @@ public class Main {
                 items.add(arr.getJSONObject(i));
             }
 
+            final M3Palette pal = M3Palette.resolve(ctx);
+            final int rippleColor = (pal.onSurface & 0x00FFFFFF) | 0x1A000000;
+
             final android.widget.LinearLayout container = new android.widget.LinearLayout(ctx);
             container.setOrientation(android.widget.LinearLayout.VERTICAL);
+            container.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(6), AndroidUtilities.dp(12), AndroidUtilities.dp(6));
+            container.setClipToPadding(false);
             container.setLayoutParams(new android.view.ViewGroup.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1790,50 +1975,67 @@ public class Main {
 
             final java.util.ArrayList<android.view.View> rowViews = new java.util.ArrayList<android.view.View>();
 
+            final Runnable refreshSegmentShapes = new Runnable() {
+                @Override
+                public void run() {
+                    int n = rowViews.size();
+                    for (int k = 0; k < n; k++) {
+                        android.view.View rv = rowViews.get(k);
+                        float topR = (k == 0) ? 20f : 6f;
+                        float botR = (k == n - 1) ? 20f : 6f;
+                        rv.setBackground(createM3Ripple(pal.surfaceContainer, rippleColor, topR, botR, 0));
+                        android.view.ViewGroup.LayoutParams rawLp = rv.getLayoutParams();
+                        if (rawLp instanceof android.widget.LinearLayout.LayoutParams) {
+                            ((android.widget.LinearLayout.LayoutParams) rawLp).bottomMargin = (k < n - 1) ? AndroidUtilities.dp(2) : 0;
+                            rv.setLayoutParams(rawLp);
+                        }
+                    }
+                }
+            };
+
             for (int i = 0; i < items.size(); i++) {
                 final org.json.JSONObject item = items.get(i);
                 final android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
                 row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
                 row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-                row.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(10), AndroidUtilities.dp(16), AndroidUtilities.dp(10));
-                row.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                row.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(12), AndroidUtilities.dp(16), AndroidUtilities.dp(12));
+                row.setElevation(0f);
+                row.setClickable(true);
+                row.setFocusable(true);
+                android.widget.LinearLayout.LayoutParams rowLp = new android.widget.LinearLayout.LayoutParams(
                         android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
-                try {
-                    row.setBackground(Theme.getSelectorDrawable(false));
-                } catch (Throwable ignored) {}
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                rowLp.bottomMargin = (i < items.size() - 1) ? AndroidUtilities.dp(2) : 0;
+                row.setLayoutParams(rowLp);
 
                 android.widget.TextView handle = new android.widget.TextView(ctx);
                 handle.setText("≡");
-                handle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 22);
+                handle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 20);
                 handle.setGravity(android.view.Gravity.CENTER);
-                try {
-                    handle.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon));
-                } catch (Throwable ignored) {}
+                handle.setTextColor(pal.onSurfaceVariant);
+                handle.setBackground(createM3Shape(pal.surfaceContainerHigh, 999f, 999f, 0));
                 android.widget.LinearLayout.LayoutParams hLp = new android.widget.LinearLayout.LayoutParams(
-                        AndroidUtilities.dp(38), AndroidUtilities.dp(38));
-                hLp.rightMargin = AndroidUtilities.dp(6);
+                        AndroidUtilities.dp(34), AndroidUtilities.dp(34));
+                hLp.rightMargin = AndroidUtilities.dp(12);
                 row.addView(handle, hLp);
 
                 android.widget.LinearLayout textCol = new android.widget.LinearLayout(ctx);
                 textCol.setOrientation(android.widget.LinearLayout.VERTICAL);
 
                 android.widget.TextView titleTv = new android.widget.TextView(ctx);
-                titleTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 16);
+                titleTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15.5f);
+                titleTv.setTypeface(Typeface.DEFAULT_BOLD);
                 titleTv.setSingleLine(true);
                 titleTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                try {
-                    titleTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
-                } catch (Throwable ignored) {}
+                titleTv.setTextColor(pal.onSurface);
                 textCol.addView(titleTv);
 
                 final android.widget.TextView subTv = new android.widget.TextView(ctx);
-                subTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 13);
+                subTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 12.5f);
                 subTv.setSingleLine(true);
                 subTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                try {
-                    subTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
-                } catch (Throwable ignored) {}
+                subTv.setTextColor(pal.onSurfaceVariant);
+                subTv.setPadding(0, AndroidUtilities.dp(2), 0, 0);
                 textCol.addView(subTv);
 
                 android.widget.LinearLayout.LayoutParams tLp = new android.widget.LinearLayout.LayoutParams(
@@ -1866,6 +2068,7 @@ public class Main {
                 row.setOnClickListener(new android.view.View.OnClickListener() {
                     @Override
                     public void onClick(android.view.View v) {
+                        try { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); } catch (Throwable ignored) {}
                         boolean nv = !item.optBoolean("enabled", true);
                         try { item.put("enabled", nv); } catch (Throwable ignored) {}
                         sw.setChecked(nv, true);
@@ -1877,6 +2080,7 @@ public class Main {
                 row.setOnLongClickListener(new android.view.View.OnLongClickListener() {
                     @Override
                     public boolean onLongClick(android.view.View v) {
+                        try { v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); } catch (Throwable ignored) {}
                         int pos = rowViews.indexOf(row);
                         if (pos >= 0 && onLongClick != null) {
                             lastChannelLongClickIdx = pos;
@@ -1896,6 +2100,7 @@ public class Main {
                         if (action == android.view.MotionEvent.ACTION_DOWN) {
                             dragging = true;
                             lastRawY = ev.getRawY();
+                            try { v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); } catch (Throwable ignored) {}
                             try {
                                 android.view.ViewParent p = container.getParent();
                                 while (p != null) {
@@ -1904,8 +2109,8 @@ public class Main {
                                 }
                             } catch (Throwable ignored) {}
                             try {
-                                row.setElevation(AndroidUtilities.dp(6));
-                                row.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                                row.setElevation(AndroidUtilities.dp(4));
+                                row.setBackground(createM3Shape(pal.surfaceContainerHigh, 20f, 20f, 0));
                                 row.bringToFront();
                             } catch (Throwable ignored) {}
                             return true;
@@ -1925,6 +2130,7 @@ public class Main {
                                 container.removeView(row);
                                 container.addView(row, nextIdx);
                                 row.setTranslationY(newTy - rowH);
+                                try { v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
                             } else if (newTy < -rowH * 0.55f && idx > 0) {
                                 int prevIdx = idx - 1;
                                 java.util.Collections.swap(items, idx, prevIdx);
@@ -1932,6 +2138,7 @@ public class Main {
                                 container.removeView(row);
                                 container.addView(row, prevIdx);
                                 row.setTranslationY(newTy + rowH);
+                                try { v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
                             }
                             return true;
                         } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
@@ -1947,7 +2154,7 @@ public class Main {
                                 row.animate().translationY(0f).setDuration(150).start();
                                 try {
                                     row.setElevation(0f);
-                                    row.setBackground(Theme.getSelectorDrawable(false));
+                                    refreshSegmentShapes.run();
                                 } catch (Throwable ignored) {}
                                 notifySave.run();
                             }
@@ -1961,6 +2168,7 @@ public class Main {
                 container.addView(row);
             }
 
+            refreshSegmentShapes.run();
             return container;
         } catch (Throwable t) {
             Log.e(TAG, "pyCreateReorderableChannelsView error", t);

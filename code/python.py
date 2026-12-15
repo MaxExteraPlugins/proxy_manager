@@ -36,13 +36,221 @@ __id__ = "proxy_manager"
 __name__ = "Proxy Manager"
 __description__ = "Поиск и проверка рабочих MTProto, WebProxy и SOCKS5 прокси из каналов Telegram."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.0.79"
+__version__ = "1.1.1"
 __icon__ = "MaxExteraPluginsStickers/35"
 __min_version__ = "12.10.6"
 
 ENTRY_CLASS = "com.exteraplugins.proxy_manager.Main"
 DEX_BEGIN = "__DEX_BEGIN__"
 DEX_END = "__DEX_END__"
+
+
+# ------------------------------------------------------------------
+# Material Design 3 (M3 / Material You) Semantic Color Tokens & Helpers
+# Supports Android 12+ Dynamic Color with tonal M3 Light/Dark fallback
+# ------------------------------------------------------------------
+
+def _m3_i32(val):
+    v = int(val) & 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _m3_with_alpha(color_int, alpha_byte):
+    return _m3_i32(((int(alpha_byte) & 0xFF) << 24) | (int(color_int) & 0x00FFFFFF))
+
+
+def _m3_blend(c1, c2, ratio):
+    c1 = int(c1) & 0xFFFFFFFF
+    c2 = int(c2) & 0xFFFFFFFF
+    inv = 1.0 - float(ratio)
+    r1, g1, b1 = (c1 >> 16) & 0xFF, (c1 >> 8) & 0xFF, c1 & 0xFF
+    r2, g2, b2 = (c2 >> 16) & 0xFF, (c2 >> 8) & 0xFF, c2 & 0xFF
+    r = max(0, min(255, int(r1 * inv + r2 * ratio)))
+    g = max(0, min(255, int(g1 * inv + g2 * ratio)))
+    b = max(0, min(255, int(b1 * inv + b2 * ratio)))
+    return _m3_i32(0xFF000000 | (r << 16) | (g << 8) | b)
+
+
+class _M3Palette:
+    @staticmethod
+    def _sys_color(ctx, name, fallback):
+        try:
+            Build = jclass("android.os.Build")
+            if ctx is not None and int(Build.VERSION.SDK_INT) >= 31:
+                res_id = int(ctx.getResources().getIdentifier(name, "color", "android"))
+                if res_id != 0:
+                    return _m3_i32(ctx.getColor(res_id))
+        except Exception:
+            pass
+        return _m3_i32(fallback)
+
+    @classmethod
+    def resolve(cls, ctx=None):
+        is_dark = False
+        try:
+            Theme = jclass("org.telegram.ui.ActionBar.Theme")
+            is_dark = bool(Theme.isCurrentThemeDark())
+        except Exception:
+            pass
+        return cls(ctx, is_dark)
+
+    def __init__(self, ctx, is_dark):
+        self.dark = bool(is_dark)
+        if self.dark:
+            n900 = self._sys_color(ctx, "system_neutral1_900", 0xFF191C20)
+            n800 = self._sys_color(ctx, "system_neutral1_800", 0xFF2E3135)
+            n1000 = self._sys_color(ctx, "system_neutral1_1000", 0xFF0C0E12)
+            n100 = self._sys_color(ctx, "system_neutral1_100", 0xFFE2E2E9)
+            nv200 = self._sys_color(ctx, "system_neutral2_200", 0xFFC4C6D0)
+            nv400 = self._sys_color(ctx, "system_neutral2_400", 0xFF8E9099)
+            nv700 = self._sys_color(ctx, "system_neutral2_700", 0xFF44474F)
+
+            self.surface = _m3_blend(n900, n1000, 0.55)
+            self.surfaceContainerLow = _m3_blend(n900, n1000, 0.25)
+            self.surfaceContainer = n900
+            self.surfaceContainerHigh = _m3_blend(n900, n800, 0.45)
+            self.surfaceContainerHighest = _m3_blend(n900, n800, 0.85)
+
+            self.primary = self._sys_color(ctx, "system_accent1_200", 0xFFB0C6FF)
+            self.onPrimary = self._sys_color(ctx, "system_accent1_800", 0xFF002D6E)
+            self.primaryContainer = self._sys_color(ctx, "system_accent1_700", 0xFF28437F)
+            self.onPrimaryContainer = self._sys_color(ctx, "system_accent1_100", 0xFFD9E2FF)
+
+            self.secondaryContainer = self._sys_color(ctx, "system_accent2_700", 0xFF3E4759)
+            self.onSecondaryContainer = self._sys_color(ctx, "system_accent2_100", 0xFFDAE2F9)
+
+            self.onSurface = n100
+            self.onSurfaceVariant = nv200
+            self.outline = nv400
+            self.outlineVariant = nv700
+
+            self.pingFastFg = _m3_i32(0xFF5EE0A0)
+            self.pingFastBg = _m3_i32(0x2834D399)
+            self.pingMidFg = _m3_i32(0xFFFFB25E)
+            self.pingMidBg = _m3_i32(0x2EFF9500)
+            self.pingSlowFg = _m3_i32(0xFFFF6E68)
+            self.pingSlowBg = _m3_i32(0x2EFF5449)
+            self.errorFg = _m3_i32(0xFFFF8982)
+            self.errorBg = _m3_i32(0x33EF4444)
+
+            self.protoSocksFg = _m3_i32(0xFFFFB76B)
+            self.protoSocksBg = _m3_i32(0x2EFF9800)
+            self.protoTlsFg = _m3_i32(0xFFD9A6FF)
+            self.protoTlsBg = _m3_i32(0x2EAB47BC)
+            self.protoMtFg = _m3_i32(0xFF8CC2FF)
+            self.protoMtBg = _m3_i32(0x2E42A5F5)
+        else:
+            n10 = self._sys_color(ctx, "system_neutral1_10", 0xFFFBFBFF)
+            n50 = self._sys_color(ctx, "system_neutral1_50", 0xFFF0F1F8)
+            n100 = self._sys_color(ctx, "system_neutral1_100", 0xFFE3E5EE)
+            n900 = self._sys_color(ctx, "system_neutral1_900", 0xFF1A1B20)
+            nv700 = self._sys_color(ctx, "system_neutral2_700", 0xFF45464F)
+            nv500 = self._sys_color(ctx, "system_neutral2_500", 0xFF757780)
+            nv200 = self._sys_color(ctx, "system_neutral2_200", 0xFFC5C6D0)
+
+            self.surface = _m3_blend(n10, n50, 0.25)
+            self.surfaceContainerLow = _m3_blend(n10, n50, 0.55)
+            self.surfaceContainer = n50
+            self.surfaceContainerHigh = _m3_blend(n50, n100, 0.50)
+            self.surfaceContainerHighest = n100
+
+            self.primary = self._sys_color(ctx, "system_accent1_600", 0xFF3E5AA9)
+            self.onPrimary = _m3_i32(0xFFFFFFFF)
+            self.primaryContainer = self._sys_color(ctx, "system_accent1_100", 0xFFD9E2FF)
+            self.onPrimaryContainer = self._sys_color(ctx, "system_accent1_900", 0xFF001945)
+
+            self.secondaryContainer = self._sys_color(ctx, "system_accent2_100", 0xFFDAE2F9)
+            self.onSecondaryContainer = self._sys_color(ctx, "system_accent2_900", 0xFF131C2B)
+
+            self.onSurface = n900
+            self.onSurfaceVariant = nv700
+            self.outline = nv500
+            self.outlineVariant = nv200
+
+            self.pingFastFg = _m3_i32(0xFF147A4B)
+            self.pingFastBg = _m3_i32(0x1E10B981)
+            self.pingMidFg = _m3_i32(0xFFC25E00)
+            self.pingMidBg = _m3_i32(0x1FED6C02)
+            self.pingSlowFg = _m3_i32(0xFFC62828)
+            self.pingSlowBg = _m3_i32(0x1FD32F2F)
+            self.errorFg = _m3_i32(0xFFB3261E)
+            self.errorBg = _m3_i32(0x22DC2626)
+
+            self.protoSocksFg = _m3_i32(0xFFC25E00)
+            self.protoSocksBg = _m3_i32(0x1FFF9800)
+            self.protoTlsFg = _m3_i32(0xFF7B1FA2)
+            self.protoTlsBg = _m3_i32(0x1F9C27B0)
+            self.protoMtFg = _m3_i32(0xFF1565C0)
+            self.protoMtBg = _m3_i32(0x1F2196F3)
+
+        self.rippleOnSurface = _m3_with_alpha(self.onSurface, 0x1A)
+        self.rippleOnPrimary = _m3_with_alpha(self.onPrimary, 0x26)
+        self.rippleOnContainer = _m3_with_alpha(self.onPrimaryContainer, 0x1F)
+
+
+def _m3_shape(bg_color, top_dp, bot_dp=None, stroke_color=0):
+    if bot_dp is None:
+        bot_dp = top_dp
+    GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+    t_r = float(AndroidUtilities.dp(float(top_dp)))
+    b_r = float(AndroidUtilities.dp(float(bot_dp)))
+    gd = GradientDrawable()
+    gd.setColor(_m3_i32(bg_color))
+    gd.setCornerRadii([t_r, t_r, t_r, t_r, b_r, b_r, b_r, b_r])
+    if stroke_color:
+        gd.setStroke(AndroidUtilities.dp(1), _m3_i32(stroke_color))
+    return gd
+
+
+def _m3_ripple(bg_color, ripple_color, top_dp, bot_dp=None, stroke_color=0):
+    if bot_dp is None:
+        bot_dp = top_dp
+    try:
+        RippleDrawable = jclass("android.graphics.drawable.RippleDrawable")
+        ColorStateList = jclass("android.content.res.ColorStateList")
+        content = _m3_shape(bg_color, top_dp, bot_dp, stroke_color)
+        mask = _m3_shape(0xFFFFFFFF, top_dp, bot_dp, 0)
+        return RippleDrawable(ColorStateList.valueOf(_m3_i32(ripple_color)), content, mask)
+    except Exception:
+        return _m3_shape(bg_color, top_dp, bot_dp, stroke_color)
+
+
+def _m3_haptic(view):
+    try:
+        if view is not None:
+            HFC = jclass("android.view.HapticFeedbackConstants")
+            view.performHapticFeedback(HFC.KEYBOARD_TAP)
+    except Exception:
+        pass
+
+
+def _m3_nav_bottom():
+    try:
+        return int(AndroidUtilities.navigationBarHeight)
+    except Exception:
+        return 0
+
+
+def _m3_status_top():
+    try:
+        return int(AndroidUtilities.statusBarHeight)
+    except Exception:
+        return 0
+
+
+def _m3_style_input(edit_text, pal):
+    try:
+        edit_text.setTextColor(pal.onSurface)
+        edit_text.setHintTextColor(pal.onSurfaceVariant)
+        edit_text.setBackground(_m3_shape(pal.surfaceContainerHigh, 12, 12, pal.outlineVariant))
+        edit_text.setPadding(
+            AndroidUtilities.dp(14),
+            AndroidUtilities.dp(12),
+            AndroidUtilities.dp(14),
+            AndroidUtilities.dp(12),
+        )
+    except Exception:
+        pass
 
 
 def _get_context_and_fragment(view=None):
@@ -2623,11 +2831,12 @@ class AuthorChannelHelper:
             from org.telegram.ui.ActionBar import Theme
 
             dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(act)
 
             layout = LinearLayout(act)
             layout.setOrientation(LinearLayout.VERTICAL)
             layout.setGravity(Gravity.CENTER_HORIZONTAL)
-            layout.setPadding(dp(24), dp(20), dp(24), dp(10))
+            layout.setPadding(dp(24), dp(22), dp(24), dp(12))
 
             sticker_drawable = None
             if self.icon_sticker:
@@ -2644,15 +2853,15 @@ class AuthorChannelHelper:
                 iv.setImageDrawable(sticker_drawable)
                 lp_iv = LinearLayout.LayoutParams(dp(120), dp(120))
                 lp_iv.gravity = Gravity.CENTER_HORIZONTAL
-                lp_iv.bottomMargin = dp(14)
+                lp_iv.bottomMargin = dp(16)
                 layout.addView(iv, lp_iv)
 
             if title_text:
                 tt = TextView(act)
                 tt.setText(title_text)
-                tt.setTextSize(19.0)
+                tt.setTextSize(20.0)
                 tt.setTypeface(AndroidUtilities.bold())
-                tt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                tt.setTextColor(pal.onSurface)
                 tt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_t = LinearLayout.LayoutParams(-1, -2)
                 lp_t.bottomMargin = dp(8)
@@ -2661,8 +2870,8 @@ class AuthorChannelHelper:
             if message_text:
                 mt = TextView(act)
                 mt.setText(message_text)
-                mt.setTextSize(15.0)
-                mt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                mt.setTextSize(14.5)
+                mt.setTextColor(pal.onSurfaceVariant)
                 mt.setLineSpacing(float(dp(3)), 1.0)
                 mt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_m = LinearLayout.LayoutParams(-1, -2)
@@ -2951,39 +3160,36 @@ class Plugin(BasePlugin):
                                     Theme = jclass("org.telegram.ui.ActionBar.Theme")
                                     LayoutHelper = jclass("org.telegram.ui.Components.LayoutHelper")
                                     dp = AndroidUtilities.dp
+                                    pal = _M3Palette.resolve(act)
 
                                     bar = LinearLayout(act)
                                     bar.setTag("pm_floating_bar")
                                     bar.setOrientation(LinearLayout.VERTICAL)
                                     bar.setGravity(Gravity.CENTER_HORIZONTAL)
-                                    bar.setPadding(dp(10), dp(8), dp(10), dp(8))
+                                    bar.setPadding(dp(12), dp(10), dp(12), dp(10))
                                     try:
-                                        bg = GradientDrawable()
-                                        bg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-                                        bg.setCornerRadius(float(dp(22)))
-                                        bg.setStroke(dp(1), Theme.getColor(Theme.key_divider))
-                                        bar.setBackground(bg)
-                                        bar.setElevation(float(dp(8)))
+                                        bar.setBackground(_m3_shape(pal.surfaceContainerHigh, 28, 28, pal.outlineVariant))
+                                        bar.setElevation(0.0)
                                     except Exception:
                                         pass
 
-                                    def _make_pill(label, on_tap, bg_color, text_color):
+                                    def _make_pill(label, on_tap, bg_color, text_color, ripple_color):
                                         tv = TextView(act)
                                         tv.setText(label)
+                                        tv.setAllCaps(False)
                                         tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5)
                                         tv.setSingleLine(True)
-                                        tv.setPadding(dp(14), dp(8), dp(14), dp(8))
+                                        tv.setPadding(dp(16), dp(9), dp(16), dp(9))
                                         tv.setGravity(Gravity.CENTER)
+                                        tv.setClickable(True)
+                                        tv.setFocusable(True)
                                         try:
-                                            pill_bg = GradientDrawable()
-                                            pill_bg.setCornerRadius(float(dp(14)))
-                                            pill_bg.setColor(bg_color)
-                                            tv.setBackground(pill_bg)
+                                            tv.setBackground(_m3_ripple(bg_color, ripple_color, 999, 999, 0))
                                             tv.setTextColor(text_color)
                                             tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
                                         except Exception:
                                             pass
-                                        tv.setOnClickListener(OnClickListener(lambda _v: on_tap()))
+                                        tv.setOnClickListener(OnClickListener(lambda v: (_m3_haptic(v), on_tap())))
                                         return tv
 
                                     row1 = LinearLayout(act)
@@ -2993,17 +3199,19 @@ class Plugin(BasePlugin):
                                     b_search = _make_pill(
                                         "Поиск прокси" if _is_ru() else "Find Proxy",
                                         lambda: plugin._quick_search_and_connect(),
-                                        Theme.getColor(Theme.key_featuredStickers_addButton),
-                                        Theme.getColor(Theme.key_featuredStickers_buttonText),
+                                        pal.primary,
+                                        pal.onPrimary,
+                                        pal.rippleOnPrimary,
                                     )
                                     b_settings = _make_pill(
                                         "Proxy Manager",
                                         lambda f=fragment: plugin._open_pm_settings_from_fragment(f),
-                                        Theme.getColor(Theme.key_dialogButtonSelector),
-                                        Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                        pal.secondaryContainer,
+                                        pal.onSecondaryContainer,
+                                        pal.rippleOnSurface,
                                     )
 
-                                    row1.addView(b_search, LayoutHelper.createLinear(-2, -2, 0, 0, 6, 0))
+                                    row1.addView(b_search, LayoutHelper.createLinear(-2, -2, 0, 0, 8, 0))
                                     row1.addView(b_settings, LayoutHelper.createLinear(-2, -2))
 
                                     row2 = LinearLayout(act)
@@ -3013,22 +3221,31 @@ class Plugin(BasePlugin):
                                     b_countries = _make_pill(
                                         "Страны" if _is_ru() else "Countries",
                                         lambda a=act: plugin._open_tg_country_filter_sheet(a),
-                                        Theme.getColor(Theme.key_dialogButtonSelector),
-                                        Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                        pal.secondaryContainer,
+                                        pal.onSecondaryContainer,
+                                        pal.rippleOnSurface,
                                     )
                                     b_tools = _make_pill(
                                         "Инструменты" if _is_ru() else "Tools",
                                         lambda f=fragment: plugin._open_proxy_tools_sheet(f),
-                                        Theme.getColor(Theme.key_dialogButtonSelector),
-                                        Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                        pal.secondaryContainer,
+                                        pal.onSecondaryContainer,
+                                        pal.rippleOnSurface,
                                     )
-                                    row2.addView(b_countries, LayoutHelper.createLinear(-2, -2, 0, 0, 6, 0))
+                                    row2.addView(b_countries, LayoutHelper.createLinear(-2, -2, 0, 0, 8, 0))
                                     row2.addView(b_tools, LayoutHelper.createLinear(-2, -2))
 
-                                    bar.addView(row1, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6))
+                                    bar.addView(row1, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 8))
                                     bar.addView(row2, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_HORIZONTAL))
 
-                                    fv.addView(bar, LayoutHelper.createFrame(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 16, 0, 16, 16))
+                                    nav_b_dp = 16
+                                    try:
+                                        nb_px = _m3_nav_bottom()
+                                        if nb_px > 0 and AndroidUtilities.density > 0:
+                                            nav_b_dp = 16 + int(nb_px / float(AndroidUtilities.density))
+                                    except Exception:
+                                        pass
+                                    fv.addView(bar, LayoutHelper.createFrame(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 16, 0, 16, nav_b_dp))
 
                                     try:
                                         lv = _get_obj_field(fragment, "listView")
@@ -4953,71 +5170,65 @@ class Plugin(BasePlugin):
             Color = jclass("android.graphics.Color")
             LayoutHelper = jclass("org.telegram.ui.Components.LayoutHelper")
             dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(act)
 
             dlg = Dialog(act, R_android.Theme_Black_NoTitleBar_Fullscreen)
             self._wizard_dialog_open = True
             self._wizard_dlg = dlg
 
             root = FrameLayout(act)
-            bg_drawable = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                [Color.parseColor("#070B14"), Color.parseColor("#0F1B33"), Color.parseColor("#141029")],
-            )
-            root.setBackground(bg_drawable)
+            root.setBackgroundColor(pal.surface)
+            anim = None
 
-            # Smooth Windows-OOBE-like ambient gradient shimmer
-            try:
-                ev = ArgbEvaluator()
-                c1_a, c1_b = Color.parseColor("#060913"), Color.parseColor("#112142")
-                c2_a, c2_b = Color.parseColor("#0D172B"), Color.parseColor("#1B1438")
-                c3_a, c3_b = Color.parseColor("#120E24"), Color.parseColor("#091526")
-                anim = ValueAnimator.ofFloat([0.0, 1.0])
-                anim.setDuration(4200)
-                anim.setRepeatCount(ValueAnimator.INFINITE)
-                anim.setRepeatMode(ValueAnimator.REVERSE)
-
-                class _GradUpdate(dynamic_proxy(ValueAnimator.AnimatorUpdateListener)):
-                    def onAnimationUpdate(self, va):
-                        try:
-                            t = float(va.getAnimatedValue())
-                            col1 = int(ev.evaluate(t, c1_a, c1_b))
-                            col2 = int(ev.evaluate(t, c2_a, c2_b))
-                            col3 = int(ev.evaluate(t, c3_a, c3_b))
-                            bg_drawable.setColors([col1, col2, col3])
-                        except Exception:
-                            pass
-
-                anim.addUpdateListener(_GradUpdate())
-                anim.start()
-            except Exception:
-                anim = None
+            status_top = _m3_status_top()
+            nav_bottom = _m3_nav_bottom()
 
             content_wrap = LinearLayout(act)
             content_wrap.setOrientation(LinearLayout.VERTICAL)
             content_wrap.setGravity(Gravity.CENTER)
-            content_wrap.setPadding(dp(26), dp(36), dp(26), dp(36))
+            content_wrap.setClipToPadding(False)
+            content_wrap.setPadding(dp(24), dp(64) + status_top, dp(24), dp(36) + nav_bottom)
 
             scroll = ScrollView(act)
             scroll.setFillViewport(True)
+            scroll.setClipToPadding(False)
+            scroll.setVerticalScrollBarEnabled(False)
             scroll.addView(content_wrap, FrameLayout.LayoutParams(-1, -1))
             root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
 
-            # Top-left "Back" button
+            top_margin_dp = 14
+            try:
+                if status_top > 0 and AndroidUtilities.density > 0:
+                    top_margin_dp = 12 + int(status_top / float(AndroidUtilities.density))
+            except Exception:
+                pass
+
+            # Top-left "Back" M3 pill button
             View = jclass("android.view.View")
             back_tv = TextView(act)
             back_tv.setText("← Назад")
+            back_tv.setAllCaps(False)
             back_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
-            back_tv.setTextColor(Color.parseColor("#B3FFFFFF"))
-            back_tv.setPadding(dp(16), dp(14), dp(16), dp(14))
+            back_tv.setTextColor(pal.onSurfaceVariant)
+            back_tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+            back_tv.setPadding(dp(16), dp(9), dp(16), dp(9))
+            back_tv.setBackground(_m3_ripple(pal.surfaceContainerHigh, pal.rippleOnSurface, 999, 999, 0))
+            back_tv.setClickable(True)
+            back_tv.setFocusable(True)
             back_tv.setVisibility(View.GONE)
-            root.addView(back_tv, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.LEFT, 8, 12, 0, 0))
+            root.addView(back_tv, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.LEFT, 16, top_margin_dp, 0, 0))
 
-            # Top-right "Later" button
+            # Top-right "Later" M3 pill button
             later_tv = TextView(act)
             later_tv.setText("Позже")
+            later_tv.setAllCaps(False)
             later_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14)
-            later_tv.setTextColor(Color.parseColor("#99FFFFFF"))
-            later_tv.setPadding(dp(16), dp(14), dp(16), dp(14))
+            later_tv.setTextColor(pal.onSurfaceVariant)
+            later_tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+            later_tv.setPadding(dp(16), dp(9), dp(16), dp(9))
+            later_tv.setBackground(_m3_ripple(pal.surfaceContainerHigh, pal.rippleOnSurface, 999, 999, 0))
+            later_tv.setClickable(True)
+            later_tv.setFocusable(True)
 
             _closing = [False]
 
@@ -5045,8 +5256,8 @@ class Plugin(BasePlugin):
                 except Exception:
                     pass
 
-            later_tv.setOnClickListener(OnClickListener(lambda _v: _close_wizard()))
-            root.addView(later_tv, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.RIGHT, 0, 12, 8, 0))
+            later_tv.setOnClickListener(OnClickListener(lambda v: (_m3_haptic(v), _close_wizard())))
+            root.addView(later_tv, LayoutHelper.createFrame(-2, -2, Gravity.TOP | Gravity.RIGHT, 0, top_margin_dp, 16, 0))
 
             class _OnDismiss(dynamic_proxy(jclass("android.content.DialogInterface$OnDismissListener"))):
                 def onDismiss(self, _d):
@@ -5082,11 +5293,11 @@ class Plugin(BasePlugin):
             def _make_title(txt):
                 tv = TextView(act)
                 tv.setText(txt)
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 23)
-                tv.setTextColor(Color.WHITE)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24)
+                tv.setTextColor(pal.onSurface)
                 tv.setGravity(Gravity.CENTER)
                 try:
-                    tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+                    tv.setTypeface(AndroidUtilities.bold())
                 except Exception:
                     pass
                 return tv
@@ -5095,31 +5306,32 @@ class Plugin(BasePlugin):
                 tv = TextView(act)
                 tv.setText(txt)
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5)
-                tv.setTextColor(Color.parseColor("#B3FFFFFF"))
+                tv.setTextColor(pal.onSurfaceVariant)
                 tv.setGravity(Gravity.CENTER)
                 return tv
 
             def _make_choice_btn(txt, accent=False, on_tap=None):
                 btn = TextView(act)
                 btn.setText(txt)
+                btn.setAllCaps(False)
                 btn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5)
-                btn.setTextColor(Color.WHITE)
                 btn.setGravity(Gravity.CENTER)
-                btn.setPadding(dp(18), dp(14), dp(18), dp(14))
-                shape = GradientDrawable()
-                shape.setCornerRadius(float(dp(14)))
+                btn.setPadding(dp(20), dp(15), dp(20), dp(15))
+                btn.setClickable(True)
+                btn.setFocusable(True)
+                btn.setElevation(0.0)
                 if accent:
-                    shape.setColor(Color.parseColor("#2B7DE9"))
+                    btn.setTextColor(pal.onPrimary)
+                    btn.setBackground(_m3_ripple(pal.primary, pal.rippleOnPrimary, 999, 999, 0))
                 else:
-                    shape.setColor(Color.parseColor("#1FFFFFFF"))
-                    shape.setStroke(dp(1), Color.parseColor("#33FFFFFF"))
-                btn.setBackground(shape)
+                    btn.setTextColor(pal.onSurface)
+                    btn.setBackground(_m3_ripple(pal.surfaceContainerHigh, pal.rippleOnSurface, 999, 999, 0))
                 try:
                     btn.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
                 except Exception:
                     pass
                 if on_tap:
-                    btn.setOnClickListener(OnClickListener(lambda _v: on_tap()))
+                    btn.setOnClickListener(OnClickListener(lambda v: (_m3_haptic(v), on_tap())))
                 return btn
 
             step_history = []
@@ -5153,7 +5365,7 @@ class Plugin(BasePlugin):
                     else:
                         _update_back_btn()
 
-            back_tv.setOnClickListener(OnClickListener(lambda _v: _go_back()))
+            back_tv.setOnClickListener(OnClickListener(lambda v: (_m3_haptic(v), _go_back())))
 
             def _go_step(step_id, push_history=True):
                 cal_state["queue"] = None
@@ -5197,10 +5409,7 @@ class Plugin(BasePlugin):
                                     val_tv.setText(f"Выбрано: {v} прокси")
                             sb = AltSeekbar(act, _WizDrag(), 5, 300, "Макс. прокси", "5", "300")
                             sb.setProgress(float(cur_lim))
-                            sb_bg = GradientDrawable()
-                            sb_bg.setCornerRadius(float(dp(14)))
-                            sb_bg.setColor(Color.parseColor("#E6FFFFFF"))
-                            sb.setBackground(sb_bg)
+                            sb.setBackground(_m3_shape(pal.surfaceContainer, 20, 20, 0))
                             content_wrap.addView(sb, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 22))
                         except Exception:
                             pass
@@ -5272,16 +5481,9 @@ class Plugin(BasePlugin):
                         content_wrap.addView(_make_sub("Вставьте ссылки на каналы, чаты или GitHub по одной в строке"), LayoutHelper.createLinear(-1, -2, 0, 0, 0, 16))
                         ed = EditText(act)
                         ed.setHint("@channel\nhttps://t.me/...\nhttps://github.com/...")
-                        ed.setTextColor(Color.WHITE)
-                        ed.setHintTextColor(Color.parseColor("#80FFFFFF"))
                         ed.setMinLines(4)
                         ed.setMaxLines(7)
-                        ed.setPadding(dp(14), dp(12), dp(14), dp(12))
-                        ed_bg = GradientDrawable()
-                        ed_bg.setCornerRadius(float(dp(12)))
-                        ed_bg.setColor(Color.parseColor("#1AFFFFFF"))
-                        ed_bg.setStroke(dp(1), Color.parseColor("#33FFFFFF"))
-                        ed.setBackground(ed_bg)
+                        _m3_style_input(ed, pal)
                         content_wrap.addView(ed, LayoutHelper.createLinear(-1, -2, 0, 0, 0, 14))
 
                         def _save_sources_and_next():
@@ -5588,17 +5790,14 @@ class Plugin(BasePlugin):
 
         lay = LinearLayout(act)
         lay.setOrientation(LinearLayout.VERTICAL)
-        lay.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(10), AndroidUtilities.dp(24), AndroidUtilities.dp(10))
+        lay.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(12), AndroidUtilities.dp(24), AndroidUtilities.dp(12))
 
+        pal = _M3Palette.resolve(act)
         field = AndroidEditText(act)
         field.setHint("30")
         field.setInputType(2)
         field.setText(str(self.get_setting("proxy_max_count", 30)))
-        try:
-            field.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
-            field.setHintTextColor(Theme.getColor(Theme.key_dialogTextHint))
-        except Exception:
-            pass
+        _m3_style_input(field, pal)
         lay.addView(field)
 
         b = AlertDialogBuilder(act)
@@ -6856,6 +7055,7 @@ class Plugin(BasePlugin):
             from org.telegram.ui.Components import BackupImageView, LayoutHelper
 
             dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(act)
 
             for item in sponsors:
                 if not isinstance(item, dict):
@@ -6878,31 +7078,29 @@ class Plugin(BasePlugin):
                 card = LinearLayout(act)
                 card.setOrientation(LinearLayout.VERTICAL)
                 card.setGravity(Gravity.CENTER_HORIZONTAL)
-                card.setPadding(dp(16), dp(14), dp(16), dp(12))
-
+                card.setPadding(dp(16), dp(16), dp(16), dp(14))
+                card.setElevation(0.0)
+                card.setClickable(True)
+                card.setFocusable(True)
                 try:
-                    bg = GradientDrawable()
-                    bg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-                    bg.setCornerRadius(float(dp(18)))
-                    bg.setStroke(dp(1), Theme.getColor(Theme.key_divider))
-                    card.setBackground(bg)
+                    card.setBackground(_m3_ripple(pal.surfaceContainer, pal.rippleOnSurface, 24, 24, 0))
                 except Exception:
                     pass
 
                 avatar = BackupImageView(act)
-                avatar.setRoundRadius(dp(22))
+                avatar.setRoundRadius(dp(24))
                 avatar.setAspectFit(True)
-                card.addView(avatar, LayoutHelper.createLinear(130, 130, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 8))
+                card.addView(avatar, LayoutHelper.createLinear(130, 130, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 10))
                 _load_sponsor_icon(avatar, icon_str, title_text, url)
 
                 name = TextView(act)
                 name.setText(title_text)
-                name.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
+                name.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15.5)
                 name.setGravity(Gravity.CENTER)
                 name.setSingleLine(True)
                 try:
-                    name.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                    name.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
+                    name.setTextColor(pal.onSurface)
+                    name.setTypeface(AndroidUtilities.bold())
                 except Exception:
                     pass
                 card.addView(name, LayoutHelper.createLinear(-1, -2, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 4))
@@ -6912,31 +7110,20 @@ class Plugin(BasePlugin):
                 d.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
                 d.setGravity(Gravity.CENTER)
                 try:
-                    d.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+                    d.setTextColor(pal.onSurfaceVariant)
                 except Exception:
                     pass
-                card.addView(d, LayoutHelper.createLinear(-1, -2, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 6))
-
-                try:
-                    sep = View(act)
-                    sep.setBackgroundColor(Theme.getColor(Theme.key_divider))
-                    sep_lp = LinearLayout.LayoutParams(-1, dp(1))
-                    sep_lp.setMargins(dp(16), dp(4), dp(16), dp(4))
-                    sep_wrap = LinearLayout(act)
-                    sep_wrap.addView(sep, sep_lp)
-                    card.addView(sep_wrap)
-                except Exception:
-                    pass
+                card.addView(d, LayoutHelper.createLinear(-1, -2, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 12))
 
                 try:
                     btn_row = LinearLayout(act)
                     btn_row.setOrientation(LinearLayout.HORIZONTAL)
                     btn_row.setGravity(Gravity.CENTER)
-                    btn_row.setPadding(dp(8), dp(6), dp(8), dp(6))
+                    btn_row.setPadding(dp(14), dp(9), dp(14), dp(9))
                     btn_row.setClickable(True)
+                    btn_row.setFocusable(True)
                     try:
-                        selector = Theme.createSelectorDrawable(Theme.getColor(Theme.key_listSelector), 2)
-                        btn_row.setBackground(selector)
+                        btn_row.setBackground(_m3_ripple(pal.primaryContainer, pal.rippleOnContainer, 999, 999, 0))
                     except Exception:
                         pass
 
@@ -6947,25 +7134,28 @@ class Plugin(BasePlugin):
                         from androidx.core.content import ContextCompat
                         drawable = ContextCompat.getDrawable(act, res_id)
                         if drawable is not None:
-                            drawable.setTint(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
+                            drawable.setTint(pal.onPrimaryContainer)
                             icon_v.setImageDrawable(drawable)
                     except Exception:
                         pass
-                    btn_row.addView(icon_v, LayoutHelper.createLinear(20, 20, Gravity.CENTER_VERTICAL, 0, 0, 3, 0))
+                    btn_row.addView(icon_v, LayoutHelper.createLinear(18, 18, Gravity.CENTER_VERTICAL, 0, 0, 6, 0))
 
                     tv = TextView(act)
                     tv.setText(L.g("open_channel"))
+                    tv.setAllCaps(False)
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
                     tv.setMaxLines(2)
                     tv.setHorizontallyScrolling(False)
                     tv.setGravity(Gravity.CENTER)
                     try:
-                        tv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText))
+                        tv.setTextColor(pal.onPrimaryContainer)
+                        tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
                     except Exception:
                         pass
                     btn_row.addView(tv, LinearLayout.LayoutParams(-2, -2))
 
-                    def _open(u=url):
+                    def _open(v=None, u=url):
+                        _m3_haptic(v)
                         if u:
                             try:
                                 from org.telegram.messenger.browser import Browser
@@ -8552,15 +8742,22 @@ class Plugin(BasePlugin):
                     container.addView(cell)
                     cells.append(cell)
             else:
-                # Fallback to standard views if CheckBoxCell is completely unavailable
+                # Fallback to M3 segmented tonal rows if CheckBoxCell is unavailable
                 from android.widget import TextView, CheckBox
                 from android.view import Gravity
+                pal = _M3Palette.resolve(act)
+                n_items = len(items)
+                container.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(8), AndroidUtilities.dp(14), AndroidUtilities.dp(8))
                 for i, (label, is_checked) in enumerate(zip(items, checked_states)):
                     row = LinearLayout(act)
                     row.setOrientation(LinearLayout.HORIZONTAL)
                     row.setGravity(Gravity.CENTER_VERTICAL)
-                    row.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(8), AndroidUtilities.dp(16), AndroidUtilities.dp(8))
+                    row.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(11), AndroidUtilities.dp(14), AndroidUtilities.dp(11))
                     row.setClickable(True)
+                    row.setFocusable(True)
+                    top_r = 20 if i == 0 else 6
+                    bot_r = 20 if i == n_items - 1 else 6
+                    row.setBackground(_m3_ripple(pal.surfaceContainer, pal.rippleOnSurface, top_r, bot_r, 0))
 
                     cb = CheckBox(act)
                     cb.setChecked(bool(is_checked))
@@ -8570,8 +8767,8 @@ class Plugin(BasePlugin):
                     tv = TextView(act)
                     tv.setText(label)
                     tv.setTextSize(15)
-                    tv.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
-                    tv.setPadding(AndroidUtilities.dp(10), 0, 0, 0)
+                    tv.setTextColor(pal.onSurface)
+                    tv.setPadding(0, 0, AndroidUtilities.dp(10), 0)
 
                     lp_tv = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0)
                     tv.setLayoutParams(lp_tv)
@@ -8580,11 +8777,14 @@ class Plugin(BasePlugin):
                     row.addView(cb)
                     cells.append(cb)
 
-                    def make_toggle_cb(target_cb):
-                        return lambda: target_cb.setChecked(not target_cb.isChecked())
+                    def make_toggle_cb(target_cb, target_row):
+                        return lambda: (_m3_haptic(target_row), target_cb.setChecked(not target_cb.isChecked()))
 
-                    _set_click_listener(row, make_toggle_cb(cb))
-                    container.addView(row)
+                    _set_click_listener(row, make_toggle_cb(cb, row))
+                    r_lp = LinearLayout.LayoutParams(-1, -2)
+                    if i < n_items - 1:
+                        r_lp.bottomMargin = AndroidUtilities.dp(2)
+                    container.addView(row, r_lp)
 
             scroll.addView(container)
 
@@ -8966,13 +9166,15 @@ class Plugin(BasePlugin):
             from android.widget import EditText, LinearLayout
             from android.text import InputType
 
+            pal = _M3Palette.resolve(act)
             et = EditText(act)
             et.setInputType(InputType.TYPE_CLASS_NUMBER)
             et.setHint(f"1 - {len(sorted_alive)}")
+            _m3_style_input(et, pal)
 
             layout = LinearLayout(act)
             layout.setOrientation(LinearLayout.VERTICAL)
-            layout.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(10), AndroidUtilities.dp(24), AndroidUtilities.dp(10))
+            layout.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(12), AndroidUtilities.dp(24), AndroidUtilities.dp(12))
             layout.addView(et)
 
             builder = AlertDialogBuilder(act)
@@ -9079,11 +9281,17 @@ class Plugin(BasePlugin):
             from android.graphics.drawable import GradientDrawable
             from android.graphics import Color
 
+            dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(act)
+            nav_bottom = _m3_nav_bottom()
+
             builder = BottomSheet.Builder(act)
             builder.setTitle(f"{L.g('scan_results_ui_title')} ({len(alive)})", True)
 
             scroll = ScrollView(act)
-            scroll.setVerticalScrollBarEnabled(True)
+            scroll.setVerticalScrollBarEnabled(False)
+            scroll.setClipToPadding(False)
+            scroll.setBackgroundColor(pal.surface)
 
             try:
                 class _ScrollTouch(dynamic_proxy(View.OnTouchListener)):
@@ -9100,11 +9308,13 @@ class Plugin(BasePlugin):
 
             container = LinearLayout(act)
             container.setOrientation(LinearLayout.VERTICAL)
+            container.setClipToPadding(False)
+            container.setBackgroundColor(pal.surface)
             container.setPadding(
-                AndroidUtilities.dp(14),
-                AndroidUtilities.dp(6),
-                AndroidUtilities.dp(14),
-                AndroidUtilities.dp(24),
+                dp(16),
+                dp(8),
+                dp(16),
+                dp(28) + nav_bottom,
             )
 
             sub_tv = TextView(act)
@@ -9119,42 +9329,41 @@ class Plugin(BasePlugin):
             sub_text = f"{L.g('sorted_by_ping')} • {dt_str}" if dt_str else L.g("sorted_by_ping")
             sub_tv.setText(sub_text)
             sub_tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
-            sub_tv.setTextColor(Theme.getColor(Theme.key_dialogTextGray))
-            sub_tv.setPadding(0, 0, 0, AndroidUtilities.dp(10))
+            sub_tv.setTextColor(pal.onSurfaceVariant)
+            sub_tv.setPadding(dp(2), 0, dp(2), dp(12))
             container.addView(sub_tv)
 
             actions_row = LinearLayout(act)
             actions_row.setOrientation(LinearLayout.HORIZONTAL)
-            actions_row.setPadding(0, 0, 0, AndroidUtilities.dp(12))
+            actions_row.setPadding(0, 0, 0, dp(14))
 
             card_updaters = []
 
-            def create_button(text, bg_color, text_color, on_click_fn):
+            def create_button(text, bg_color, text_color, on_click_fn, ripple_color=None):
                 tv = TextView(act)
                 tv.setText(text)
+                tv.setAllCaps(False)
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
-                tv.setTypeface(AndroidUtilities.bold())
+                tv.setTypeface(AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_MEDIUM))
                 tv.setTextColor(text_color)
                 tv.setGravity(Gravity.CENTER)
-                tv.setPadding(
-                    AndroidUtilities.dp(12),
-                    AndroidUtilities.dp(8),
-                    AndroidUtilities.dp(12),
-                    AndroidUtilities.dp(8),
-                )
-                shape = GradientDrawable()
-                shape.setCornerRadius(AndroidUtilities.dp(8))
-                shape.setColor(bg_color)
-                tv.setBackground(shape)
+                tv.setPadding(dp(14), dp(9), dp(14), dp(9))
+                rc = ripple_color if ripple_color is not None else pal.rippleOnSurface
+                tv.setBackground(_m3_ripple(bg_color, rc, 999, 999, 0))
                 tv.setClickable(True)
+                tv.setFocusable(True)
+
+                def _wrapped(v):
+                    _m3_haptic(v)
+                    on_click_fn(tv)
 
                 try:
-                    tv.setOnClickListener(OnClickListener(lambda v: on_click_fn(tv)))
+                    tv.setOnClickListener(OnClickListener(_wrapped))
                 except Exception:
                     try:
                         class _JavaClicker(dynamic_proxy(View.OnClickListener)):
                             def onClick(self, v):
-                                on_click_fn(tv)
+                                _wrapped(v)
                         tv.setOnClickListener(_JavaClicker())
                     except Exception as ex:
                         log(f"Failed to set button click listener: {ex}")
@@ -9165,25 +9374,22 @@ class Plugin(BasePlugin):
                 iv.setImageResource(icon_res)
                 iv.setColorFilter(icon_color)
                 iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE)
-                iv.setPadding(
-                    AndroidUtilities.dp(6),
-                    AndroidUtilities.dp(6),
-                    AndroidUtilities.dp(6),
-                    AndroidUtilities.dp(6),
-                )
-                shape = GradientDrawable()
-                shape.setCornerRadius(AndroidUtilities.dp(8))
-                shape.setColor(bg_color)
-                iv.setBackground(shape)
+                iv.setPadding(dp(8), dp(8), dp(8), dp(8))
+                iv.setBackground(_m3_ripple(bg_color, pal.rippleOnSurface, 999, 999, 0))
                 iv.setClickable(True)
+                iv.setFocusable(True)
+
+                def _wrapped(v):
+                    _m3_haptic(v)
+                    on_click_fn(iv)
 
                 try:
-                    iv.setOnClickListener(OnClickListener(lambda v: on_click_fn(iv)))
+                    iv.setOnClickListener(OnClickListener(_wrapped))
                 except Exception:
                     try:
                         class _JavaClicker(dynamic_proxy(View.OnClickListener)):
                             def onClick(self, v):
-                                on_click_fn(iv)
+                                _wrapped(v)
                         iv.setOnClickListener(_JavaClicker())
                     except Exception:
                         pass
@@ -9212,21 +9418,23 @@ class Plugin(BasePlugin):
 
             btn_add_all = create_button(
                 L.g("add_all_to_tg"),
-                Theme.getColor(Theme.key_featuredStickers_addButton),
-                Theme.getColor(Theme.key_featuredStickers_buttonText),
+                pal.primary,
+                pal.onPrimary,
                 on_add_all_click,
+                pal.rippleOnPrimary,
             )
             actions_row.addView(btn_add_all)
 
             spacer = TextView(act)
-            spacer.setPadding(AndroidUtilities.dp(8), 0, 0, 0)
+            spacer.setPadding(dp(8), 0, 0, 0)
             actions_row.addView(spacer)
 
             btn_copy_all = create_button(
                 L.g("copy_all_links"),
-                Theme.getColor(Theme.key_dialogButtonSelector),
-                Theme.getColor(Theme.key_dialogTextBlack),
+                pal.secondaryContainer,
+                pal.onSecondaryContainer,
                 lambda v: self._copy_all_links(alive),
+                pal.rippleOnSurface,
             )
             actions_row.addView(btn_copy_all)
             container.addView(actions_row)
@@ -9372,18 +9580,9 @@ class Plugin(BasePlugin):
 
                 card = LinearLayout(act)
                 card.setOrientation(LinearLayout.VERTICAL)
-                card.setPadding(
-                    AndroidUtilities.dp(14),
-                    AndroidUtilities.dp(12),
-                    AndroidUtilities.dp(14),
-                    AndroidUtilities.dp(12),
-                )
-
-                card_bg = GradientDrawable()
-                card_bg.setCornerRadius(AndroidUtilities.dp(14))
-                card_bg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-                card_bg.setStroke(AndroidUtilities.dp(1), Theme.getColor(Theme.key_divider))
-                card.setBackground(card_bg)
+                card.setPadding(dp(16), dp(14), dp(16), dp(14))
+                card.setElevation(0.0)
+                card.setBackground(_m3_ripple(pal.surfaceContainer, pal.rippleOnSurface, 22, 22, 0))
 
                 top_row = LinearLayout(act)
                 top_row.setOrientation(LinearLayout.HORIZONTAL)
@@ -9396,9 +9595,9 @@ class Plugin(BasePlugin):
                 c_text = f"{flag} {country}" if flag else (country or "Unknown")
                 title_view = TextView(act)
                 title_view.setText(c_text)
-                title_view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5)
+                title_view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
                 title_view.setTypeface(AndroidUtilities.bold())
-                title_view.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+                title_view.setTextColor(pal.onSurface)
                 title_container.addView(title_view)
 
                 if country_code:
@@ -9406,59 +9605,50 @@ class Plugin(BasePlugin):
                     code_badge.setText(str(country_code))
                     code_badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5)
                     code_badge.setTypeface(AndroidUtilities.bold())
-                    code_badge.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-                    code_bg = GradientDrawable()
-                    code_bg.setCornerRadius(AndroidUtilities.dp(4))
-                    code_bg.setColor(Color.parseColor("#14808080"))
-                    code_badge.setBackground(code_bg)
-                    code_badge.setPadding(AndroidUtilities.dp(4), AndroidUtilities.dp(1), AndroidUtilities.dp(4), AndroidUtilities.dp(1))
+                    code_badge.setTextColor(pal.onSurfaceVariant)
+                    code_badge.setBackground(_m3_shape(pal.surfaceContainerHigh, 999, 999, 0))
+                    code_badge.setPadding(dp(7), dp(2), dp(7), dp(2))
                     lp_code = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                    lp_code.setMargins(AndroidUtilities.dp(5), 0, 0, 0)
+                    lp_code.setMargins(dp(6), 0, 0, 0)
                     title_container.addView(code_badge, lp_code)
 
                 proto_badge = TextView(act)
                 proto_badge.setText(str(p_type).upper())
                 proto_badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10)
                 proto_badge.setTypeface(AndroidUtilities.bold())
-                proto_bg = GradientDrawable()
-                proto_bg.setCornerRadius(AndroidUtilities.dp(5))
                 p_type_lower = str(p_type).lower()
                 if "socks" in p_type_lower:
-                    proto_bg.setColor(Color.parseColor("#1AFF9800"))
-                    proto_badge.setTextColor(Color.parseColor("#E65100"))
+                    proto_badge.setBackground(_m3_shape(pal.protoSocksBg, 999, 999, 0))
+                    proto_badge.setTextColor(pal.protoSocksFg)
                 elif "tls" in p_type_lower:
-                    proto_bg.setColor(Color.parseColor("#1A9C27B0"))
-                    proto_badge.setTextColor(Color.parseColor("#7B1FA2"))
+                    proto_badge.setBackground(_m3_shape(pal.protoTlsBg, 999, 999, 0))
+                    proto_badge.setTextColor(pal.protoTlsFg)
                 else:
-                    proto_bg.setColor(Color.parseColor("#1A2196F3"))
-                    proto_badge.setTextColor(Color.parseColor("#1976D2"))
-                proto_badge.setBackground(proto_bg)
-                proto_badge.setPadding(AndroidUtilities.dp(6), AndroidUtilities.dp(2), AndroidUtilities.dp(6), AndroidUtilities.dp(2))
+                    proto_badge.setBackground(_m3_shape(pal.protoMtBg, 999, 999, 0))
+                    proto_badge.setTextColor(pal.protoMtFg)
+                proto_badge.setPadding(dp(8), dp(2), dp(8), dp(2))
                 lp_proto = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                lp_proto.setMargins(AndroidUtilities.dp(6), 0, 0, 0)
+                lp_proto.setMargins(dp(6), 0, 0, 0)
                 title_container.addView(proto_badge, lp_proto)
 
                 top_row.addView(title_container, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0))
 
                 ping_view = TextView(act)
-                ping_bg = GradientDrawable()
-                ping_bg.setCornerRadius(AndroidUtilities.dp(6))
                 if ping < 300:
-                    ping_view.setText(f"⚡ {ping} ms")
-                    ping_bg.setColor(Color.parseColor("#1A4CAF50"))
-                    ping_view.setTextColor(Color.parseColor("#2E7D32"))
+                    ping_view.setText(f"{ping} ms")
+                    ping_view.setBackground(_m3_shape(pal.pingFastBg, 999, 999, 0))
+                    ping_view.setTextColor(pal.pingFastFg)
                 elif ping < 700:
                     ping_view.setText(f"{ping} ms")
-                    ping_bg.setColor(Color.parseColor("#1AFF9800"))
-                    ping_view.setTextColor(Color.parseColor("#EF6C00"))
+                    ping_view.setBackground(_m3_shape(pal.pingMidBg, 999, 999, 0))
+                    ping_view.setTextColor(pal.pingMidFg)
                 else:
                     ping_view.setText(f"{ping} ms")
-                    ping_bg.setColor(Color.parseColor("#1AF44336"))
-                    ping_view.setTextColor(Color.parseColor("#C62828"))
-                ping_view.setBackground(ping_bg)
+                    ping_view.setBackground(_m3_shape(pal.pingSlowBg, 999, 999, 0))
+                    ping_view.setTextColor(pal.pingSlowFg)
                 ping_view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5)
                 ping_view.setTypeface(AndroidUtilities.bold())
-                ping_view.setPadding(AndroidUtilities.dp(7), AndroidUtilities.dp(2), AndroidUtilities.dp(7), AndroidUtilities.dp(2))
+                ping_view.setPadding(dp(9), dp(3), dp(9), dp(3))
                 top_row.addView(ping_view)
 
                 card.addView(top_row)
@@ -9466,12 +9656,13 @@ class Plugin(BasePlugin):
                 host_view = TextView(act)
                 host_view.setText(f"{server}:{port}")
                 host_view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
-                host_view.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-                host_view.setPadding(0, AndroidUtilities.dp(3), 0, 0)
+                host_view.setTextColor(pal.onSurfaceVariant)
+                host_view.setPadding(0, dp(4), 0, 0)
                 host_view.setClickable(True)
 
                 def make_copy_host(hp):
                     def do_c(v):
+                        _m3_haptic(v)
                         AndroidUtilities.addToClipboard(hp)
                         BulletinHelper.show_info(f"Скопировано: {hp}")
                     return do_c
@@ -9483,12 +9674,12 @@ class Plugin(BasePlugin):
                     src_view = TextView(act)
                     src_view.setText(L.g('source_channel', source))
                     src_view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12)
-                    src_view.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText))
-                    src_view.setPadding(0, AndroidUtilities.dp(2), 0, 0)
+                    src_view.setTextColor(pal.primary)
+                    src_view.setPadding(0, dp(2), 0, 0)
                     if msg_link:
                         src_view.setClickable(True)
                         try:
-                            src_view.setOnClickListener(OnClickListener(lambda v, ml=msg_link: _open_link(ml)))
+                            src_view.setOnClickListener(OnClickListener(lambda v, ml=msg_link: (_m3_haptic(v), _open_link(ml))))
                         except Exception:
                             pass
                     card.addView(src_view)
@@ -9496,24 +9687,21 @@ class Plugin(BasePlugin):
                 btns_row = LinearLayout(act)
                 btns_row.setOrientation(LinearLayout.HORIZONTAL)
                 btns_row.setGravity(Gravity.CENTER_VERTICAL)
-                btns_row.setPadding(0, AndroidUtilities.dp(10), 0, 0)
+                btns_row.setPadding(0, dp(12), 0, 0)
 
                 cur_url = url
                 is_added = bool(_call_dex("pyIsProxyAdded", cur_url))
                 btn_state = {"added": is_added}
 
                 def update_card_btn(btn_view, added):
-                    shape = GradientDrawable()
-                    shape.setCornerRadius(AndroidUtilities.dp(8))
                     if added:
                         btn_view.setText(L.g("btn_delete"))
-                        shape.setColor(Color.parseColor("#1CE53935"))
-                        btn_view.setTextColor(Color.parseColor("#E53935"))
+                        btn_view.setBackground(_m3_ripple(pal.errorBg, _m3_with_alpha(pal.errorFg, 0x26), 999, 999, 0))
+                        btn_view.setTextColor(pal.errorFg)
                     else:
                         btn_view.setText(L.g("btn_add"))
-                        shape.setColor(Theme.getColor(Theme.key_featuredStickers_addButton))
-                        btn_view.setTextColor(Theme.getColor(Theme.key_featuredStickers_buttonText))
-                    btn_view.setBackground(shape)
+                        btn_view.setBackground(_m3_ripple(pal.primaryContainer, pal.rippleOnContainer, 999, 999, 0))
+                        btn_view.setTextColor(pal.onPrimaryContainer)
 
                 def make_add_toggle_action(target_url, state_dict):
                     def do_toggle(btn_view):
@@ -9586,9 +9774,10 @@ class Plugin(BasePlugin):
 
                 btn_add = create_button(
                     L.g("btn_add"),
-                    Theme.getColor(Theme.key_featuredStickers_addButton),
-                    Theme.getColor(Theme.key_featuredStickers_buttonText),
+                    pal.primaryContainer,
+                    pal.onPrimaryContainer,
                     make_add_toggle_action(cur_url, btn_state),
+                    pal.rippleOnContainer,
                 )
                 update_card_btn(btn_add, is_added)
 
@@ -9604,28 +9793,30 @@ class Plugin(BasePlugin):
 
                 btn_conn = create_button(
                     L.g("btn_connect"),
-                    Theme.getColor(Theme.key_dialogButtonSelector),
-                    Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                    pal.secondaryContainer,
+                    pal.onSecondaryContainer,
                     make_connect_action(cur_url),
+                    pal.rippleOnSurface,
                 )
                 p_conn = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 )
-                p_conn.setMargins(AndroidUtilities.dp(8), 0, 0, 0)
+                p_conn.setMargins(dp(8), 0, 0, 0)
                 btns_row.addView(btn_conn, p_conn)
 
                 btn_copy = create_button(
                     L.g("btn_copy"),
-                    Theme.getColor(Theme.key_dialogButtonSelector),
-                    Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                    pal.surfaceContainerHigh,
+                    pal.onSurface,
                     make_copy_action(cur_url),
+                    pal.rippleOnSurface,
                 )
                 p_copy = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 )
-                p_copy.setMargins(AndroidUtilities.dp(8), 0, 0, 0)
+                p_copy.setMargins(dp(8), 0, 0, 0)
                 btns_row.addView(btn_copy, p_copy)
 
                 if msg_link:
@@ -9634,12 +9825,12 @@ class Plugin(BasePlugin):
                         icon_res = int(getattr(R_drawable, "msg_openin", getattr(R_drawable, "msg_channel")))
                         btn_post = create_icon_button(
                             icon_res,
-                            Theme.getColor(Theme.key_dialogButtonSelector),
-                            Theme.getColor(Theme.key_windowBackgroundWhiteBlueText),
+                            pal.surfaceContainerHigh,
+                            pal.primary,
                             lambda _v, ml=msg_link: _open_link(ml),
                         )
-                        p_post = LinearLayout.LayoutParams(AndroidUtilities.dp(34), AndroidUtilities.dp(34))
-                        p_post.setMargins(AndroidUtilities.dp(8), 0, 0, 0)
+                        p_post = LinearLayout.LayoutParams(dp(36), dp(36))
+                        p_post.setMargins(dp(8), 0, 0, 0)
                         btns_row.addView(btn_post, p_post)
                     except Exception:
                         pass
@@ -9712,9 +9903,10 @@ class Plugin(BasePlugin):
 
                             btn_more = create_button(
                                 btn_text,
-                                Theme.getColor(Theme.key_dialogButtonSelector),
-                                Theme.getColor(Theme.key_windowBackgroundWhiteBlackText),
+                                pal.secondaryContainer,
+                                pal.onSecondaryContainer,
                                 lambda v: render_next_batch(),
+                                pal.rippleOnSurface,
                             )
                             btn_box.addView(btn_more)
                             more_btn_row[0] = btn_box
@@ -10051,15 +10243,17 @@ class Plugin(BasePlugin):
         scr = ScrollView(act)
         lay = LinearLayout(act)
         lay.setOrientation(LinearLayout.VERTICAL)
-        lay.setPadding(AndroidUtilities.dp(20), AndroidUtilities.dp(10), AndroidUtilities.dp(20), AndroidUtilities.dp(10))
+        lay.setPadding(AndroidUtilities.dp(22), AndroidUtilities.dp(12), AndroidUtilities.dp(22), AndroidUtilities.dp(12))
         scr.addView(lay)
+
+        pal = _M3Palette.resolve(act)
 
         tv = TextView(act)
         tv.setText(L.g("add_channel_hint"))
         tv.setTextSize(14.0)
-        tv.setPadding(0, 0, 0, AndroidUtilities.dp(8))
+        tv.setPadding(0, 0, 0, AndroidUtilities.dp(10))
         try:
-            tv.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+            tv.setTextColor(pal.onSurfaceVariant)
         except Exception:
             pass
         lay.addView(tv)
@@ -10069,11 +10263,7 @@ class Plugin(BasePlugin):
         field.setSingleLine(False)
         field.setMaxLines(6)
         field.setTextSize(15.0)
-        try:
-            field.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
-            field.setHintTextColor(Theme.getColor(Theme.key_dialogTextHint))
-        except Exception:
-            pass
+        _m3_style_input(field, pal)
         lay.addView(field)
 
         builder = AlertDialogBuilder(act)
@@ -10277,13 +10467,30 @@ class Plugin(BasePlugin):
                     Theme = jclass("org.telegram.ui.ActionBar.Theme")
                     LayoutHelper = jclass("org.telegram.ui.Components.LayoutHelper")
                     dp = AndroidUtilities.dp
+                    pal = _M3Palette.resolve(act)
 
                     container = LinearLayout(act)
                     container.setOrientation(LinearLayout.VERTICAL)
+                    container.setPadding(dp(12), dp(6), dp(12), dp(6))
+                    container.setClipToPadding(False)
                     container.setLayoutParams(LinearLayout.LayoutParams(-1, -2))
 
                     ch_items = list(channels)
                     row_views = []
+
+                    def _refresh_row_segments():
+                        n = len(row_views)
+                        for k, rv in enumerate(row_views):
+                            top_r = 20 if k == 0 else 6
+                            bot_r = 20 if k == n - 1 else 6
+                            try:
+                                rv.setBackground(_m3_shape(pal.surfaceContainer, top_r, bot_r, 0))
+                                lp_rv = LinearLayout.LayoutParams(-1, -2)
+                                if k < n - 1:
+                                    lp_rv.bottomMargin = dp(2)
+                                rv.setLayoutParams(lp_rv)
+                            except Exception:
+                                pass
 
                     class _ChannelLongClick(dynamic_proxy(View.OnLongClickListener)):
                         def __init__(self, row_tag):
@@ -10291,6 +10498,7 @@ class Plugin(BasePlugin):
                             self.row_tag = int(row_tag)
 
                         def onLongClick(self, _v):
+                            _m3_haptic(_v)
                             pos = -1
                             for idx_i, rv_i in enumerate(row_views):
                                 try:
@@ -10322,6 +10530,7 @@ class Plugin(BasePlugin):
                             container.removeAllViews()
                             for rv_item in row_views:
                                 container.addView(rv_item, LinearLayout.LayoutParams(-1, -2))
+                            _refresh_row_segments()
                             plugin._set_channels_config(ch_items)
 
                     for idx, ch in enumerate(ch_items):
@@ -10334,10 +10543,8 @@ class Plugin(BasePlugin):
                         row.setTag(idx)
                         row.setOrientation(LinearLayout.HORIZONTAL)
                         row.setGravity(Gravity.CENTER_VERTICAL)
-                        try:
-                            row.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-                        except Exception:
-                            pass
+                        row.setElevation(0.0)
+                        row.setPadding(dp(4), dp(2), dp(4), dp(2))
 
                         arrows_col = LinearLayout(act)
                         arrows_col.setOrientation(LinearLayout.VERTICAL)
@@ -10346,36 +10553,38 @@ class Plugin(BasePlugin):
                         def _make_arrow(sym, r_tag, delta):
                             tv = TextView(act)
                             tv.setText(sym)
-                            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12)
+                            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11)
                             tv.setGravity(Gravity.CENTER)
                             tv.setClickable(True)
+                            tv.setFocusable(True)
                             try:
-                                tv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
-                                tv.setBackground(Theme.createSelectorDrawable(Theme.getColor(Theme.key_listSelector), 2))
+                                tv.setTextColor(pal.onSurfaceVariant)
+                                tv.setBackground(_m3_ripple(pal.surfaceContainerHigh, pal.rippleOnSurface, 999, 999, 0))
                             except Exception:
                                 pass
-                            tv.setOnClickListener(OnClickListener(lambda _v, t=r_tag, d=delta: _move_channel(t, d)))
+                            tv.setOnClickListener(OnClickListener(lambda v, t=r_tag, d=delta: (_m3_haptic(v), _move_channel(t, d))))
                             return tv
 
-                        arrows_col.addView(_make_arrow("▲", idx, -1), LayoutHelper.createLinear(32, 22))
-                        arrows_col.addView(_make_arrow("▼", idx, 1), LayoutHelper.createLinear(32, 22))
-                        row.addView(arrows_col, LayoutHelper.createLinear(34, 46, Gravity.CENTER_VERTICAL, 6, 0, 0, 0))
+                        arrows_col.addView(_make_arrow("▲", idx, -1), LayoutHelper.createLinear(30, 20, Gravity.CENTER, 0, 0, 0, 3))
+                        arrows_col.addView(_make_arrow("▼", idx, 1), LayoutHelper.createLinear(30, 20))
+                        row.addView(arrows_col, LayoutHelper.createLinear(34, 46, Gravity.CENTER_VERTICAL, 6, 0, 2, 0))
 
                         cell = TextCheckCell(act)
                         try:
-                            cell.setBackground(Theme.getSelectorDrawable(False))
+                            cell.setBackground(_m3_ripple(0x00000000, pal.rippleOnSurface, 16, 16, 0))
                         except Exception:
                             pass
-                        cell.setTextAndValueAndCheck(disp, f"{status_str} • {ch_depth}", is_en, False, idx < len(ch_items) - 1)
+                        cell.setTextAndValueAndCheck(disp, f"{status_str} • {ch_depth}", is_en, False, False)
 
                         def make_click(cur_ch, c_view):
-                            def on_click(_v):
+                            def on_click(v):
+                                _m3_haptic(v)
                                 new_val = not bool(cur_ch.get("enabled", True))
                                 cur_ch["enabled"] = new_val
                                 plugin._set_channels_config(ch_items)
                                 c_depth = _get_channel_depth_label(cur_ch.get("flag", 1), plugin._get_depth_days())
                                 c_status = "Включен" if new_val else "Отключен"
-                                c_view.setTextAndValueAndCheck(cur_ch.get("display", cur_ch.get("chat", "")), f"{c_status} • {c_depth}", new_val, False, True)
+                                c_view.setTextAndValueAndCheck(cur_ch.get("display", cur_ch.get("chat", "")), f"{c_status} • {c_depth}", new_val, False, False)
                             return on_click
 
                         cell.setOnClickListener(OnClickListener(make_click(ch, cell)))
@@ -10384,6 +10593,8 @@ class Plugin(BasePlugin):
 
                         row_views.append(row)
                         container.addView(row, LinearLayout.LayoutParams(-1, -2))
+
+                    _refresh_row_segments()
 
                     items.append(Custom(view=container))
                     rendered_native = True
