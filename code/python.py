@@ -36,7 +36,7 @@ __id__ = "proxy_manager"
 __name__ = "Proxy Manager"
 __description__ = "Поиск и проверка рабочих MTProto, WebProxy и SOCKS5 прокси из каналов Telegram."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 __icon__ = "MaxExteraPluginsStickers/35"
 __min_version__ = "12.10.6"
 
@@ -2955,7 +2955,28 @@ class Plugin(BasePlugin):
         self._geo_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="PM-GeoIP")
         if hasattr(self, "_channel_helper"):
             self._channel_helper.on_load()
+
+        try:
+            self.add_menu_item(
+                MenuItemData(
+                    menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+                    text=L.g("menu_proxy"),
+                    icon="msg_link2",
+                    item_id="proxy_from_message",
+                    on_click=self._on_message_proxy_click,
+                )
+            )
+        except Exception as e:
+            self.log(f"add_menu_item error: {e}")
+
+        threading.Thread(target=self._deferred_load, name="PM-init", daemon=True).start()
+
+    def _deferred_load(self):
+        if self._stop_event.is_set():
+            return
         dex.extract_and_load(__file__)
+        if self._stop_event.is_set():
+            return
         if int(self.get_setting("cache_migrated_ver", 0) or 0) < 75:
             # Clear potentially poisoned dead cache / strikes from earlier builds where DEX failed to load
             self.set_setting("dead_proxy_cache", "{}")
@@ -2988,19 +3009,8 @@ class Plugin(BasePlugin):
 
             dex.call("pySetQuickSearchCallback", QuickSearchCallback(self))
 
-        try:
-            self.add_menu_item(
-                MenuItemData(
-                    menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
-                    text=L.g("menu_proxy"),
-                    icon="msg_link2",
-                    item_id="proxy_from_message",
-                    on_click=self._on_message_proxy_click,
-                )
-            )
-        except Exception as e:
-            self.log(f"add_menu_item error: {e}")
-
+        if self._stop_event.is_set():
+            return
         self._hook_proxy_list_activity()
         self._hook_proxy_cell_badges()
         self._register_realtime_observer()
@@ -3009,14 +3019,12 @@ class Plugin(BasePlugin):
         self._start_periodic_worker()
 
         if not bool(self.get_setting("setup_completed", False)):
-            def _auto_open_wizard():
-                time.sleep(1.5)
+            if not self._stop_event.wait(2.0):
                 try:
                     if not bool(self.get_setting("setup_completed", False)):
                         run_on_ui_thread(lambda: self._open_setup_wizard())
                 except Exception:
                     pass
-            threading.Thread(target=_auto_open_wizard, daemon=True).start()
 
     def _open_pm_settings_from_fragment(self, fragment):
         try:
