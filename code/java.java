@@ -73,8 +73,8 @@ public class Main {
     private static final String TAG = "ProxyManager";
     private static final int MAX_GEO_CACHE = 500;
     private static final java.util.concurrent.ConcurrentHashMap<String, String> GEO_CACHE = new java.util.concurrent.ConcurrentHashMap<String, String>();
-    public static final String VERSION = "1.1.0";
-    public static final int VERSION_CODE = 80;
+    public static final String VERSION = "1.1.4";
+    public static final int VERSION_CODE = 81;
 
     private static volatile boolean loaded = false;
     private static final java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook> sHooks = new java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook>();
@@ -1528,9 +1528,7 @@ public class Main {
 
                         pc.saveProxyList();
 
-                        try {
-                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                        } catch (Throwable ignored) {}
+                        postProxySettingsChangedOnUi();
 
                         okBox[0] = true;
                     } catch (Throwable t) {
@@ -1666,9 +1664,7 @@ public class Main {
                                 syncM.invoke(pc);
                             } catch (Throwable ignored) {}
                             pc.saveProxyList();
-                            try {
-                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                            } catch (Throwable ignored) {}
+                            postProxySettingsChangedOnUi();
                             deletedBox[0] = true;
                         }
                     } catch (Throwable t) {
@@ -1730,9 +1726,7 @@ public class Main {
                         }
                         if (added > 0) {
                             pc.saveProxyList();
-                            try {
-                                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                            } catch (Throwable ignored) {}
+                            postProxySettingsChangedOnUi();
                         }
                         addedBox[0] = added;
                     } catch (Throwable t) {
@@ -2200,6 +2194,36 @@ public class Main {
         } catch (Throwable t) {
             return -1;
         }
+    }
+
+    public static boolean pyIsVpnActive() {
+        try {
+            Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (ctx == null) return false;
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(active);
+                    if (nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 21) {
+                android.net.Network[] nets = cm.getAllNetworks();
+                if (nets != null) {
+                    for (int i = 0; i < nets.length; i++) {
+                        android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(nets[i]);
+                        if (nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     public static boolean pyTryEnableAliveSavedProxy(int timeoutMs) {
@@ -2968,35 +2992,45 @@ public class Main {
                                 limF.setInt(req, 100);
                             } catch (Throwable ignored) {}
 
-                            ConnectionsManager.getInstance(account).sendRequest((org.telegram.tgnet.TLObject) req, new org.telegram.tgnet.RequestDelegate() {
-                                @Override
-                                public void run(final org.telegram.tgnet.TLObject response, final org.telegram.tgnet.TLRPC.TL_error error) {
-                                    AndroidUtilities.runOnUIThread(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            try {
-                                                if (response != null) {
-                                                    Field tF = response.getClass().getField("topics");
-                                                    ArrayList<?> tList = (ArrayList<?>) tF.get(response);
-                                                    if (tList != null && !tList.isEmpty()) {
-                                                        if (callback != null) callback.onTopics(serializeForumTopics(tList));
-                                                        return;
+                            Class<?> reqDelCls = org.telegram.tgnet.RequestDelegate.class;
+                            Object reqDelegate = java.lang.reflect.Proxy.newProxyInstance(
+                                reqDelCls.getClassLoader(),
+                                new Class<?>[]{reqDelCls},
+                                new java.lang.reflect.InvocationHandler() {
+                                    @Override
+                                    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                                        if ("run".equals(method.getName()) && args != null && args.length >= 1) {
+                                            final Object response = args[0];
+                                            AndroidUtilities.runOnUIThread(new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    try {
+                                                        if (response != null) {
+                                                            Field tF = response.getClass().getField("topics");
+                                                            ArrayList<?> tList = (ArrayList<?>) tF.get(response);
+                                                            if (tList != null && !tList.isEmpty()) {
+                                                                if (callback != null) callback.onTopics(serializeForumTopics(tList));
+                                                                return;
+                                                            }
+                                                        }
+                                                    } catch (Throwable t) {
+                                                        Log.e(TAG, "sendRequest getForumTopics error", t);
+                                                    }
+                                                    try {
+                                                        org.telegram.messenger.TopicsController tc2 = org.telegram.messenger.MessagesController.getInstance(UserConfig.selectedAccount).getTopicsController();
+                                                        ArrayList<?> l2 = tc2 != null ? tc2.getTopics(cId) : null;
+                                                        if (callback != null) callback.onTopics(serializeForumTopics(l2));
+                                                    } catch (Throwable ignored) {
+                                                        if (callback != null) callback.onTopics("[]");
                                                     }
                                                 }
-                                            } catch (Throwable t) {
-                                                Log.e(TAG, "sendRequest getForumTopics error", t);
-                                            }
-                                            try {
-                                                org.telegram.messenger.TopicsController tc2 = org.telegram.messenger.MessagesController.getInstance(UserConfig.selectedAccount).getTopicsController();
-                                                ArrayList<?> l2 = tc2 != null ? tc2.getTopics(cId) : null;
-                                                if (callback != null) callback.onTopics(serializeForumTopics(l2));
-                                            } catch (Throwable ignored) {
-                                                if (callback != null) callback.onTopics("[]");
-                                            }
+                                            });
                                         }
-                                    });
+                                        return null;
+                                    }
                                 }
-                            });
+                            );
+                            ConnectionsManager.getInstance(account).sendRequest((org.telegram.tgnet.TLObject) req, (org.telegram.tgnet.RequestDelegate) reqDelegate);
                             return;
                         }
                     } catch (Throwable t) {
@@ -3044,6 +3078,10 @@ public class Main {
     }
 
     public static String pyRemoveDeadProxies(final int timeoutMs, final boolean safetyNoWipe, final String protectedKeysJson) {
+        return pyRemoveDeadProxies(timeoutMs, safetyNoWipe, protectedKeysJson, false);
+    }
+
+    public static String pyRemoveDeadProxies(final int timeoutMs, final boolean safetyNoWipe, final String protectedKeysJson, final boolean dryRun) {
         try {
             final ProxyController pc = ProxyController.getInstance();
             ArrayList<?> list = pc.getProxyList();
@@ -3111,18 +3149,8 @@ public class Main {
                                 return 1;
                             }
 
-                            if (availF != null && checkingF != null && availTimeF != null) {
-                                try {
-                                    boolean av = availF.getBoolean(pi);
-                                    boolean chk = checkingF.getBoolean(pi);
-                                    long avTime = availTimeF.getLong(pi);
-                                    // Only trust Telegram's dead status if checked very recently (< 25s)
-                                    if (!chk && avTime > 0 && !av && (nowElapsed - avTime < 25000L)) {
-                                        return 0;
-                                    }
-                                } catch (Throwable ignored) {}
-                            }
-
+                            // Always verify against current network instead of trusting Telegram's cached dead status,
+                            // because toggling VPN off/on makes previous available=false flags stale.
                             String type = ps.getType() == ProxySettings.Type.WEB ? "WebProxy" : (ps.getType() == ProxySettings.Type.SOCKS5 ? "SOCKS5" : "MTProto");
                             int port = ps.getPort() > 0 ? ps.getPort() : 443;
                             int ping = pyCheckProxy(type, ps.getAddress(), port, Math.min(effectiveTimeout, 2500));
@@ -3162,19 +3190,34 @@ public class Main {
             }
 
             final java.util.ArrayList<Object> toDelete = new java.util.ArrayList<Object>();
+            final JSONArray aliveKeys = new JSONArray();
+            final JSONArray deadKeys = new JSONArray();
+            final JSONArray deadLinks = new JSONArray();
             int kept = 0;
             for (int i = 0; i < snapshot.size(); i++) {
                 Object pi = snapshot.get(i);
                 if (pi == null) continue;
+                String pKey = "";
+                String pLink = "";
+                try {
+                    ProxySettings ps = (ProxySettings) settingsF.get(pi);
+                    if (ps != null && ps.isValid()) {
+                        pKey = (ps.getAddress() + ":" + ps.getPort()).toLowerCase();
+                        pLink = ps.getLink() != null ? ps.getLink() : "";
+                    }
+                } catch (Throwable ignored) {}
                 if (states[i] > 0) {
                     kept++;
+                    if (!pKey.isEmpty()) aliveKeys.put(pKey);
                 } else {
                     toDelete.add(pi);
+                    if (!pKey.isEmpty()) deadKeys.put(pKey);
+                    if (!pLink.isEmpty()) deadLinks.put(pLink);
                 }
             }
 
             final int[] deletedCount = new int[]{0};
-            if (!toDelete.isEmpty()) {
+            if (!dryRun && !toDelete.isEmpty()) {
                 runOnUiSync(new Runnable() {
                     @Override
                     public void run() {
@@ -3224,6 +3267,10 @@ public class Main {
             JSONObject res = new JSONObject();
             res.put("deleted", deletedCount[0]);
             res.put("kept", kept);
+            res.put("aliveKeys", aliveKeys);
+            res.put("deadKeys", deadKeys);
+            res.put("deadLinks", deadLinks);
+            res.put("dryRun", dryRun);
             return res.toString();
         } catch (Throwable t) {
             Log.e(TAG, "pyRemoveDeadProxies error", t);
@@ -3248,7 +3295,11 @@ public class Main {
     }
 
     public static String pyRemoveDeadProxies(final long timeoutMs, final boolean safetyNoWipe, final String protectedKeysJson) {
-        return pyRemoveDeadProxies((int) timeoutMs, safetyNoWipe, protectedKeysJson);
+        return pyRemoveDeadProxies((int) timeoutMs, safetyNoWipe, protectedKeysJson, false);
+    }
+
+    public static String pyRemoveDeadProxies(final long timeoutMs, final boolean safetyNoWipe, final String protectedKeysJson, final boolean dryRun) {
+        return pyRemoveDeadProxies((int) timeoutMs, safetyNoWipe, protectedKeysJson, dryRun);
     }
 
     public static String pyKeepTopProxies(final int keepCount, final int timeoutMs) {
