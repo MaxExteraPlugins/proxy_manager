@@ -70,11 +70,20 @@ import org.telegram.ui.Components.RecyclerListView;
 import androidx.recyclerview.widget.RecyclerView;
 
 public class Main {
+    private static volatile java.lang.reflect.Method sMcGetInputPeer;
+    private static Object getInputPeerCompat(Object mc, long did) {
+        if (mc == null) return null;
+        try {
+            if (sMcGetInputPeer == null) sMcGetInputPeer = org.telegram.messenger.MessagesController.class.getMethod("getInputPeer", long.class);
+            return sMcGetInputPeer.invoke(mc, Long.valueOf(did));
+        } catch (Throwable ignored) {}
+        return null;
+    }
     private static final String TAG = "ProxyManager";
     private static final int MAX_GEO_CACHE = 500;
     private static final java.util.concurrent.ConcurrentHashMap<String, String> GEO_CACHE = new java.util.concurrent.ConcurrentHashMap<String, String>();
-    public static final String VERSION = "1.1.4";
-    public static final int VERSION_CODE = 81;
+    public static final String VERSION = "1.1.17";
+    public static final int VERSION_CODE = 88;
 
     private static volatile boolean loaded = false;
     private static final java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook> sHooks = new java.util.concurrent.CopyOnWriteArrayList<XC_MethodHook.Unhook>();
@@ -98,6 +107,7 @@ public class Main {
     private static Field sLoadOpPausedF = null;
     private static Field sLoadOpParentF = null;
     private static Field sLoadOpBytesF = null;
+    private static Field sLoadOpTotalF = null;
 
     private static volatile boolean sUploadOpInit = false;
     private static Field sUploadOpStartedF = null;
@@ -596,6 +606,116 @@ public class Main {
                 }
             }
         });
+    }
+
+    public static String pyGetMediaTransferSnapshot() {
+        try {
+            int account = UserConfig.selectedAccount;
+            FileLoader fl = FileLoader.getInstance(account);
+            long openDialogId = getOpenChatDialogId();
+
+            if (!sFileLoaderInit) {
+                sFileLoaderInit = true;
+                try {
+                    Field f = FileLoader.class.getDeclaredField("loadOperationPaths");
+                    f.setAccessible(true);
+                    sFlLoadOpPathsF = f;
+                } catch (Throwable ignored) {}
+                try {
+                    Field f = FileLoader.class.getDeclaredField("uploadOperationPaths");
+                    f.setAccessible(true);
+                    sFlUploadOpPathsF = f;
+                } catch (Throwable ignored) {}
+                try {
+                    Field f = FileLoader.class.getDeclaredField("uploadOperationPathsEnc");
+                    f.setAccessible(true);
+                    sFlUploadOpPathsEncF = f;
+                } catch (Throwable ignored) {}
+            }
+
+            StringBuilder sb = new StringBuilder();
+
+            // 1. Incoming downloads strictly belonging to the currently open chat/channel
+            if (openDialogId != 0 && sFlLoadOpPathsF != null) {
+                try {
+                    ConcurrentHashMap<?, ?> map = (ConcurrentHashMap<?, ?>) sFlLoadOpPathsF.get(fl);
+                    if (map != null && !map.isEmpty()) {
+                        for (Object op : map.values()) {
+                            if (op == null) continue;
+                            if (!sLoadOpInit) {
+                                sLoadOpInit = true;
+                                Class<?> opClass = op.getClass();
+                                try { Field f = opClass.getDeclaredField("state"); f.setAccessible(true); sLoadOpStateF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("paused"); f.setAccessible(true); sLoadOpPausedF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("parentObject"); f.setAccessible(true); sLoadOpParentF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("downloadedBytes"); f.setAccessible(true); sLoadOpBytesF = f; } catch (Throwable ignored) {}
+                                try { Field f = opClass.getDeclaredField("totalBytesCount"); f.setAccessible(true); sLoadOpTotalF = f; } catch (Throwable ignored) {}
+                            }
+
+                            if (sLoadOpStateF != null && sLoadOpStateF.getInt(op) != 1) continue;
+                            if (sLoadOpPausedF != null && sLoadOpPausedF.getBoolean(op)) continue;
+
+                            // Skip ops without a concrete chat parent (avatars, stickers, previews, preloads).
+                            if (sLoadOpParentF == null) continue;
+                            Object parent = sLoadOpParentF.get(op);
+                            if (parent == null) continue;
+                            long opDialogId = 0;
+                            if (parent instanceof MessageObject) {
+                                opDialogId = ((MessageObject) parent).getDialogId();
+                            } else {
+                                try {
+                                    Method getDidM = parent.getClass().getMethod("getDialogId");
+                                    opDialogId = (Long) getDidM.invoke(parent);
+                                } catch (Throwable ignored) {}
+                            }
+                            if (opDialogId == 0 || opDialogId != openDialogId) continue;
+
+                            long dl = (sLoadOpBytesF != null) ? sLoadOpBytesF.getLong(op) : 0;
+                            long tot = (sLoadOpTotalF != null) ? sLoadOpTotalF.getLong(op) : 0;
+                            if (tot > 0 && dl >= tot) continue; // already finished downloading
+
+                            if (sb.length() > 0) sb.append(',');
+                            sb.append('d').append(System.identityHashCode(op)).append(':').append(dl);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            // 2. Outgoing uploads strictly in progress
+            try {
+                Field[] uploadFields = new Field[]{sFlUploadOpPathsF, sFlUploadOpPathsEncF};
+                for (Field f : uploadFields) {
+                    if (f == null) continue;
+                    try {
+                        ConcurrentHashMap<?, ?> map = (ConcurrentHashMap<?, ?>) f.get(fl);
+                        if (map == null || map.isEmpty()) continue;
+                        for (Object op : map.values()) {
+                            if (op == null) continue;
+                            if (!sUploadOpInit) {
+                                sUploadOpInit = true;
+                                Class<?> opClass = op.getClass();
+                                try { Field uf = opClass.getDeclaredField("started"); uf.setAccessible(true); sUploadOpStartedF = uf; } catch (Throwable ignored) {}
+                                try { Field uf = opClass.getDeclaredField("state"); uf.setAccessible(true); sUploadOpStateF = uf; } catch (Throwable ignored) {}
+                                try { Field uf = opClass.getDeclaredField("totalFileSize"); uf.setAccessible(true); sUploadOpTotalF = uf; } catch (Throwable ignored) {}
+                                try { Field uf = opClass.getDeclaredField("uploadedBytesCount"); uf.setAccessible(true); sUploadOpBytesF = uf; } catch (Throwable ignored) {}
+                            }
+                            if (sUploadOpStartedF != null && !sUploadOpStartedF.getBoolean(op)) continue;
+                            if (sUploadOpStateF != null && sUploadOpStateF.getInt(op) != 1) continue;
+                            long total = (sUploadOpTotalF != null) ? sUploadOpTotalF.getLong(op) : 0;
+                            long uploaded = (sUploadOpBytesF != null) ? sUploadOpBytesF.getLong(op) : 0;
+                            if (total > 0 && uploaded >= total) continue;
+
+                            if (sb.length() > 0) sb.append(',');
+                            sb.append('u').append(System.identityHashCode(op)).append(':').append(uploaded);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     public static long pyGetMediaTransferBytes() {
@@ -2226,6 +2346,51 @@ public class Main {
         return false;
     }
 
+    public static String pyGetNetworkSignature() {
+        try {
+            Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (ctx == null) return "unknown";
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return "unknown";
+            boolean vpn = pyIsVpnActive();
+            String transport = "none";
+            String netId = "";
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.Network active = cm.getActiveNetwork();
+                if (active == null) {
+                    return "none";
+                }
+                android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(active);
+                if (nc == null || !nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    return "none";
+                }
+                netId = String.valueOf(active.hashCode());
+                if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                    transport = "wifi";
+                } else if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    transport = "mobile";
+                } else if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    transport = "ethernet";
+                } else if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    transport = "vpn_only";
+                } else {
+                    transport = "other";
+                }
+            } else {
+                android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+                if (ni == null || !ni.isConnected()) {
+                    return "none";
+                }
+                int t = ni.getType();
+                if (t == android.net.ConnectivityManager.TYPE_WIFI) transport = "wifi";
+                else if (t == android.net.ConnectivityManager.TYPE_MOBILE) transport = "mobile";
+                else transport = "other";
+            }
+            return transport + (vpn ? ":vpn" : ":direct") + (netId.isEmpty() ? "" : (":" + netId));
+        } catch (Throwable ignored) {}
+        return "unknown";
+    }
+
     public static boolean pyTryEnableAliveSavedProxy(int timeoutMs) {
         try {
             ProxySettings working = findFirstAliveProxy(timeoutMs > 0 ? timeoutMs : 1500);
@@ -2976,17 +3141,13 @@ public class Main {
 
                     try {
                         Class<?> reqCls = null;
-                        try {
-                            reqCls = Class.forName("org.telegram.tgnet.tl.TL_forum$TL_messages_getForumTopics");
-                        } catch (Throwable t1) {
-                            try {
-                                reqCls = Class.forName("org.telegram.tgnet.TLRPC$TL_messages_getForumTopics");
-                            } catch (Throwable ignored) {}
+                        for (String cn : new String[]{"org.telegram.tlgen.TLMethod_messages_getForumTopics", "org.telegram.tgnet.tl.TL_forum$TL_messages_getForumTopics", "org.telegram.tgnet.TLRPC$TL_messages_getForumTopics"}) {
+                            try { reqCls = Class.forName(cn); break; } catch (Throwable ignored) {}
                         }
                         if (reqCls != null) {
                             Object req = reqCls.newInstance();
                             Field peerF = reqCls.getField("peer");
-                            peerF.set(req, mc.getInputPeer(-cId));
+                            peerF.set(req, getInputPeerCompat(mc, -cId));
                             try {
                                 Field limF = reqCls.getField("limit");
                                 limF.setInt(req, 100);
@@ -3030,7 +3191,22 @@ public class Main {
                                     }
                                 }
                             );
-                            ConnectionsManager.getInstance(account).sendRequest((org.telegram.tgnet.TLObject) req, (org.telegram.tgnet.RequestDelegate) reqDelegate);
+                            try {
+                                ConnectionsManager cm = ConnectionsManager.getInstance(account);
+                                Method sr = null;
+                                for (Method m : cm.getClass().getMethods()) {
+                                    if ("sendRequest".equals(m.getName()) && m.getParameterTypes().length == 2
+                                            && m.getParameterTypes()[1].getName().equals("org.telegram.tgnet.RequestDelegate")) {
+                                        sr = m;
+                                        break;
+                                    }
+                                }
+                                if (sr != null) {
+                                    sr.invoke(cm, req, reqDelegate);
+                                }
+                            } catch (Throwable invokeErr) {
+                                Log.e(TAG, "sendRequest invoke error", invokeErr);
+                            }
                             return;
                         }
                     } catch (Throwable t) {

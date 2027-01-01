@@ -36,7 +36,18 @@ __id__ = "proxy_manager"
 __name__ = "Proxy Manager"
 __description__ = "Поиск и проверка рабочих MTProto, WebProxy и SOCKS5 прокси из каналов Telegram."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.1.11"
+__version__ = "1.1.17"
+
+def _tl_new_compat(*names):
+    for _n in names:
+        try:
+            _c = jclass(_n)
+            if _c is not None:
+                return _c()
+        except Exception:
+            pass
+    return None
+
 __icon__ = "MaxExteraPluginsStickers/35"
 __min_version__ = "13.1.1"
 
@@ -458,8 +469,8 @@ def _load_sponsor_icon(avatar, icon_str, title, url):
                 _apply_doc(st_set.documents.get(idx))
                 return
 
-            req = TLRPC.TL_messages_getStickerSet()
-            req.stickerset = TLRPC.TL_inputStickerSetShortName()
+            req = _tl_new_compat("org.telegram.tlgen.TLMethod_messages_getStickerSet", "org.telegram.tgnet.TLRPC$TL_messages_getStickerSet")
+            req.stickerset = _tl_new_compat("org.telegram.tlgen.TLGen_InputStickerSet_inputStickerSetShortName", "org.telegram.tgnet.TLRPC$TL_inputStickerSetShortName")
             req.stickerset.short_name = pack_name
             req.hash = 0
 
@@ -963,6 +974,18 @@ class L:
         "offline_vault_cleared": {
             "ru": "Офлайн-запас очищен",
             "en": "Offline reserve cleared",
+        },
+        "offline_vault_clear_confirm_title": {
+            "ru": "Очистить офлайн-запас?",
+            "en": "Clear offline reserve?",
+        },
+        "offline_vault_clear_confirm_msg": {
+            "ru": "Вы точно хотите удалить все сохранённые в запасе прокси ({})?",
+            "en": "Are you sure you want to delete all saved reserve proxies ({})?",
+        },
+        "offline_vault_clear_btn": {
+            "ru": "Очистить",
+            "en": "Clear",
         },
         "net_ctx_header": {
             "ru": "Режим сети и мастер",
@@ -2835,7 +2858,7 @@ class AuthorChannelHelper:
             mc = MessagesController.getInstance(acc)
             if not mc:
                 return
-            req = TLRPC.TL_contacts_resolveUsername()
+            req = _tl_new_compat("org.telegram.tlgen.TLMethod_contacts_resolveUsername", "org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername")
             req.username = clean_user
             helper_ref = self
             def _on_resolved(response, error):
@@ -3357,6 +3380,21 @@ class Plugin(BasePlugin):
                     icon="msg_link2",
                     item_id="proxy_from_message",
                     on_click=self._on_message_proxy_click,
+                    condition=(
+                        "message != null && message.messageOwner != null && "
+                        "message.messageOwner.action == null && ("
+                        "(message.messageOwner.message != null && ("
+                        "message.messageOwner.message.toLowerCase().contains(\"proxy\") || "
+                        "message.messageOwner.message.toLowerCase().contains(\"socks\") || "
+                        "message.messageOwner.message.toLowerCase().contains(\"tg://\") || "
+                        "message.messageOwner.message.toLowerCase().contains(\"t.me/\") || "
+                        "message.messageOwner.message.toLowerCase().contains(\"secret=\") || "
+                        "message.messageOwner.message.toLowerCase().contains(\"server=\")"
+                        ")) || "
+                        "(message.messageOwner.entities != null && message.messageOwner.entities.size() > 0) || "
+                        "(message.messageOwner.reply_markup != null)"
+                        ")"
+                    ),
                 )
             )
         except Exception as e:
@@ -4443,8 +4481,7 @@ class Plugin(BasePlugin):
         self._watchdog_running = True
 
         def loop():
-            last_bytes = -1
-            stalled_seconds = 0
+            op_progress = {}
             no_conn_seconds = 0
             last_switch_time = 0.0
             last_stat_time = 0.0
@@ -4452,6 +4489,8 @@ class Plugin(BasePlugin):
             startup_time = time.time()
             was_paused = False
             resume_grace_until = 0.0
+            last_net_sig = None
+            net_change_grace_until = 0.0
 
             while getattr(self, "_watchdog_running", False) and not self._stop_event.is_set():
                 if self._stop_event.wait(1.0):
@@ -4469,17 +4508,40 @@ class Plugin(BasePlugin):
                     if is_paused:
                         was_paused = True
                         no_conn_seconds = 0
+                        op_progress.clear()
                         continue
                     elif was_paused:
                         was_paused = False
                         resume_grace_until = now + 8.0
                         no_conn_seconds = 0
+                        op_progress.clear()
+                        continue
+
+                    # Check real OS network availability and route changes (Wi-Fi <-> Mobile, VPN switch).
+                    # Never switch proxies in an elevator / offline or right after the user changed network.
+                    net_sig = _call_dex("pyGetNetworkSignature")
+                    if not net_sig or net_sig == "unknown":
+                        net_sig = "online" if self._is_network_available() else "none"
+                    if net_sig == "none" or not self._is_network_available():
+                        last_net_sig = "none"
+                        no_conn_seconds = 0
+                        op_progress.clear()
+                        continue
+                    if last_net_sig is not None and net_sig != last_net_sig:
+                        last_net_sig = net_sig
+                        net_change_grace_until = now + 15.0
+                        no_conn_seconds = 0
+                        op_progress.clear()
+                        continue
+                    last_net_sig = net_sig
+                    if now < net_change_grace_until:
+                        no_conn_seconds = 0
+                        op_progress.clear()
                         continue
 
                     # Auto-enable proxy & search when Telegram has no connection and proxy is OFF
                     if not proxy_enabled:
-                        stalled_seconds = 0
-                        last_bytes = -1
+                        op_progress.clear()
                         if (
                             (now - startup_time >= 12.0)
                             and (now >= resume_grace_until)
@@ -4510,53 +4572,75 @@ class Plugin(BasePlugin):
 
                     no_conn_seconds = 0
                     if not bool(self.get_setting("auto_switch_enabled", True)) or not bool(self.get_setting("auto_switch_media", True)):
-                        stalled_seconds = 0
-                        last_bytes = -1
+                        op_progress.clear()
                         continue
 
                     if now - last_switch_time < 15.0:
-                        stalled_seconds = 0
-                        last_bytes = -1
+                        op_progress.clear()
                         continue
 
-                    bytes_sum = _call_dex("pyGetMediaTransferBytes")
-                    if bytes_sum is None:
-                        bytes_sum = _call_dex("pyGetDownloadingBytes")
-                    if bytes_sum is None or bytes_sum < 0:
-                        stalled_seconds = 0
-                        last_bytes = -1
+                    # Track each active transfer operation individually by identity hash.
+                    # Finished files, avatars, stickers, and preloads are excluded on the Java side.
+                    snap = _call_dex("pyGetMediaTransferSnapshot")
+                    if not snap:
+                        op_progress.clear()
                         continue
 
-                    timeout_sec = int(self.get_setting("media_stall_timeout_seconds", 8))
-                    if last_bytes >= 0 and bytes_sum == last_bytes:
-                        stalled_seconds += 1
-                        if stalled_seconds >= timeout_sec:
-                            stalled_seconds = 0
-                            last_bytes = -1
-                            last_switch_time = time.time()
+                    cur_ops = {}
+                    for part in str(snap).split(","):
+                        if ":" not in part:
+                            continue
+                        oid, b_str = part.split(":", 1)
+                        try:
+                            cur_ops[oid] = int(b_str)
+                        except Exception:
+                            pass
+                    if not cur_ops:
+                        op_progress.clear()
+                        continue
+
+                    # Drop finished/canceled ops so they never compare against a new transfer.
+                    for oid in list(op_progress.keys()):
+                        if oid not in cur_ops:
+                            op_progress.pop(oid, None)
+
+                    any_progress = False
+                    for oid, b_val in cur_ops.items():
+                        prev = op_progress.get(oid)
+                        if prev is None:
+                            op_progress[oid] = (b_val, now)
+                        elif b_val > prev[0]:
+                            op_progress[oid] = (b_val, now)
+                            any_progress = True
+
+                    if any_progress:
+                        if now - last_stat_time >= 30.0:
+                            last_stat_time = now
                             cur_key = self._get_current_active_proxy_key()
                             if cur_key:
-                                self._add_proxy_cooldown(cur_key)
-                                self._record_proxy_stat(cur_key, success=False)
-                            cooldown_json = json.dumps(self._get_active_cooldown_set())
-                            strategy = int(self.get_setting("auto_switch_strategy", 0))
-                            smart_json = json.dumps(self._get_smart_scores_dict()) if self.get_setting("smart_analysis_enabled", True) else ""
-                            switched = _call_dex("pySwitchToNextProxy", cooldown_json, strategy, smart_json)
-                            if switched:
-                                if self._should_notify("notify_on_switch"):
-                                    run_on_ui_thread(
-                                        lambda: BulletinHelper.show_info(L.g("media_stalled_switched"))
-                                    )
-                                self._on_proxy_switched()
-                    else:
-                        if last_bytes >= 0 and bytes_sum > last_bytes:
-                            if now - last_stat_time >= 30.0:
-                                last_stat_time = now
-                                cur_key = self._get_current_active_proxy_key()
-                                if cur_key:
-                                    self._record_proxy_stat(cur_key, success=True)
-                        last_bytes = bytes_sum
-                        stalled_seconds = 0
+                                self._record_proxy_stat(cur_key, success=True)
+                        continue
+
+                    timeout_sec = max(1, int(self.get_setting("media_stall_timeout_seconds", 8)))
+                    # Only switch if ALL currently active ops have made ZERO progress for >= timeout_sec.
+                    all_stalled = all((now - prev_ts) >= timeout_sec for _b, prev_ts in op_progress.values())
+                    if all_stalled:
+                        op_progress.clear()
+                        last_switch_time = time.time()
+                        cur_key = self._get_current_active_proxy_key()
+                        if cur_key:
+                            self._add_proxy_cooldown(cur_key)
+                            self._record_proxy_stat(cur_key, success=False)
+                        cooldown_json = json.dumps(self._get_active_cooldown_set())
+                        strategy = int(self.get_setting("auto_switch_strategy", 0))
+                        smart_json = json.dumps(self._get_smart_scores_dict()) if self.get_setting("smart_analysis_enabled", True) else ""
+                        switched = _call_dex("pySwitchToNextProxy", cooldown_json, strategy, smart_json)
+                        if switched:
+                            if self._should_notify("notify_on_switch"):
+                                run_on_ui_thread(
+                                    lambda: BulletinHelper.show_info(L.g("media_stalled_switched"))
+                                )
+                            self._on_proxy_switched()
                 except Exception:
                     pass
 
@@ -5032,47 +5116,29 @@ class Plugin(BasePlugin):
 
     def _open_offline_vault_actions(self, *args):
         view = args[0] if args else None
-        act, frag = _get_context_and_fragment(view)
+        act, _frag = _get_context_and_fragment(view)
         if not act:
             act = _get_act()
         if not act:
             return
-        ver_cnt = len(self._get_doomsday_cache())
-        raw_cnt = len(self._get_offline_raw_pool())
         stored = self._get_offline_stored_candidates(only_tls=bool(self.get_setting("only_tls_enabled", False)))
-
-        b = AlertDialogBuilder(act)
-        b.set_title(L.g("offline_vault_title", len(stored)))
-        opts = [
-            L.g("offline_vault_opt_harvest"),
-            L.g("offline_vault_opt_connect"),
-            L.g("offline_vault_opt_show", len(stored)),
-            L.g("offline_vault_opt_clear"),
-        ]
+        if not stored:
+            BulletinHelper.show_info(L.g("offline_vault_empty"))
+            return
         plugin = self
+        b = AlertDialogBuilder(act)
+        b.set_title(L.g("offline_vault_clear_confirm_title"))
+        b.set_message(L.g("offline_vault_clear_confirm_msg", len(stored)))
 
-        def on_pick(d, which):
+        def on_clear(d, w):
             d.dismiss()
-            if which == 0:
-                plugin._trigger_offline_harvest(force=True, notify=True)
-            elif which == 1:
-                if not stored:
-                    BulletinHelper.show_error(L.g("offline_vault_empty"))
-                else:
-                    plugin._quick_search_and_connect()
-            elif which == 2:
-                if not stored:
-                    BulletinHelper.show_error(L.g("offline_vault_empty"))
-                else:
-                    plugin._show_results_bottom_sheet(stored, len(plugin._get_channels_config()), len(stored))
-            elif which == 3:
-                plugin.set_setting("offline_raw_pool", "{}")
-                plugin.set_setting("doomsday_proxy_cache", "{}")
-                plugin._rebuild_settings_ui()
-                BulletinHelper.show_info(L.g("offline_vault_cleared"))
+            plugin.set_setting("offline_raw_pool", "{}")
+            plugin.set_setting("doomsday_proxy_cache", "{}")
+            plugin._rebuild_settings_ui()
+            BulletinHelper.show_info(L.g("offline_vault_cleared"))
 
-        b.set_items(opts, on_pick)
-        b.set_negative_button(L.g("close"), lambda d, w: d.dismiss())
+        b.set_positive_button(L.g("offline_vault_clear_btn"), on_clear)
+        b.set_negative_button(L.g("cancel"), lambda d, w: d.dismiss())
         b.show()
 
     DEFAULT_BASE_CHANNELS = [
@@ -7766,7 +7832,7 @@ class Plugin(BasePlugin):
         except Exception:
             pass
 
-        req = TLRPC.TL_contacts_resolveUsername()
+        req = _tl_new_compat("org.telegram.tlgen.TLMethod_contacts_resolveUsername", "org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername")
         req.username = clean_ch
         resp, err = _send_sync_request(req, timeout=timeout)
         if resp is not None and getattr(resp, "chats", None) and resp.chats.size() > 0:
@@ -7873,18 +7939,23 @@ class Plugin(BasePlugin):
             try:
                 input_chan = None
                 if hasattr(peer, "channel_id") and getattr(peer, "channel_id", 0) != 0:
-                    input_chan = TLRPC.TL_inputChannel()
+                    input_chan = _tl_new_compat("org.telegram.tlgen.TLGen_InputChannel_inputChannel", "org.telegram.tgnet.TLRPC$TL_inputChannel")
                     input_chan.channel_id = peer.channel_id
                     input_chan.access_hash = getattr(peer, "access_hash", 0)
                 elif chat is not None and hasattr(mc, "getInputChannel"):
                     input_chan = mc.getInputChannel(chat)
 
                 if input_chan is not None:
-                    ch_req = TLRPC.TL_channels_getMessages()
+                    ch_req = _tl_new_compat("org.telegram.tlgen.TLMethod_channels_getMessages", "org.telegram.tgnet.TLRPC$TL_channels_getMessages")
                     ch_req.channel = input_chan
                     from java.lang import Integer
                     ch_req.id = ArrayList()
-                    ch_req.id.add(Integer.valueOf(tid))
+                    _im = _tl_new_compat("org.telegram.tlgen.TLGen_InputMessage_inputMessageID") if "tlgen." in str(ch_req.getClass().getName()) else None
+                    if _im is not None:
+                        _im.id = int(tid)
+                        ch_req.id.add(_im)
+                    else:
+                        ch_req.id.add(Integer.valueOf(tid))
                     m_resp, _ = _send_sync_request(ch_req, timeout=req_timeout)
                     if m_resp is not None and getattr(m_resp, "messages", None):
                         for sm in _iter_java_list(m_resp.messages):
@@ -7897,7 +7968,7 @@ class Plugin(BasePlugin):
 
             if not found_single:
                 try:
-                    single_req = TLRPC.TL_messages_getHistory()
+                    single_req = _tl_new_compat("org.telegram.tlgen.TLMethod_messages_getHistory", "org.telegram.tgnet.TLRPC$TL_messages_getHistory")
                     single_req.peer = peer
                     single_req.offset_id = tid
                     single_req.offset_date = 0
@@ -7931,7 +8002,7 @@ class Plugin(BasePlugin):
             h_resp = None
             h_err = None
             if topic_id is not None and int(topic_id) > 0:
-                hist_req = TLRPC.TL_messages_getReplies()
+                hist_req = _tl_new_compat("org.telegram.tlgen.TLMethod_messages_getReplies", "org.telegram.tgnet.TLRPC$TL_messages_getReplies")
                 hist_req.peer = peer
                 hist_req.msg_id = int(topic_id)
                 hist_req.offset_id = offset_id
@@ -7947,7 +8018,7 @@ class Plugin(BasePlugin):
                 if topic_id is not None and int(topic_id) > 0:
                     if ch_flag == 0 or found_single or batch_idx > 0 or is_forum:
                         break
-                hist_req = TLRPC.TL_messages_getHistory()
+                hist_req = _tl_new_compat("org.telegram.tlgen.TLMethod_messages_getHistory", "org.telegram.tgnet.TLRPC$TL_messages_getHistory")
                 hist_req.peer = peer
                 hist_req.offset_id = offset_id
                 hist_req.offset_date = 0
